@@ -1,5 +1,8 @@
 # pi-orchestra
 
+[![loka1 pi packages](https://img.shields.io/badge/loka1-pi%20packages-6e40c9)](https://github.com/loka1?tab=repositories&q=pi-&type=source)
+[![npm](https://img.shields.io/badge/npm-%40loka1%2Fpi--orchestra-cb3837)](https://www.npmjs.com/package/@loka1/pi-orchestra)
+
 A [pi](https://github.com/earendil-works/pi-mono) extension that **lets one pi session orchestrate other pi sessions** — runs, tasks, worker dispatches, wake-ups, questions and gates — with **no external runtime, no daemon and no socket**. Every worker is a real `pi` process with its own context window, tools and model.
 
 ```
@@ -177,6 +180,17 @@ No ports, no daemon, no external state store. The only requirement is a working 
 - Workers started before a coordinator restart are marked `lost`; they cannot be reattached.
 - No git-worktree isolation yet: workers run in the coordinator's cwd.
 - Worker usage is reported in its dispatch, but is not added to the coordinator's own cost totals.
+
+## More pi packages
+
+Focused, single-purpose extensions from the same author. Each installs on its own:
+
+| Package | What it does |
+| --- | --- |
+| **[pi-orchestra](https://github.com/loka1/pi-orchestra)** — this package | Orchestrate worker agents from one session: runs, tasks, dispatches, questions and gates.<br>`pi install npm:@loka1/pi-orchestra` |
+| **[pi-auto-compact](https://github.com/loka1/pi-auto-compact)** | Auto-compact the context at a configurable % used, globally or per model, with a status-bar indicator.<br>`pi install npm:@loka1/pi-auto-compact` |
+
+Browse all pi packages: <https://github.com/loka1?tab=repositories&q=pi-&type=source>
 
 ## License
 
