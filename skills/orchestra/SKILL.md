@@ -1,0 +1,53 @@
+---
+name: orchestra
+description: Coordinate pi worker agents from the current session — runs, tasks, dispatches, wake-ups, questions and gates — with the orchestra extension. Use when the user asks to orchestrate, parallelize or fan out work across agents, to have another agent implement/review something in parallel, or when a task is too large for one context window.
+---
+
+# Orchestrating pi workers
+
+You are the **coordinator**. The user's session stays small; workers get their own context windows.
+
+A worker is a separate `pi` process started by the `orchestra` tool. It has its own tools, model and session, shares the filesystem with you, and cannot talk to you except through `orchestra_ask` (blocking question) and its final report.
+
+## The loop
+
+1. `orchestra action=run_create` once per body of work (name + goal). Everything else lives in that run.
+2. `orchestra action=task_create` for each unit, with `deps` when one needs another's output.
+3. `orchestra action=worker_start taskId=…` (or `spec="…"` for a one-off). Start independent workers in **one** assistant turn, then call `orchestra_wait` — do not poll.
+4. When a worker settles you get a message with its report and usage. Read the evidence; rerun a check only for a gap or a contradiction.
+5. Use `orchestra_send` to steer a running worker or to give a settled one follow-up work. Use `orchestra_answer` when a worker is blocked on a question.
+6. Report to the user per task: outcome, evidence, open blockers.
+
+## Write a spec a stranger could execute
+
+Each spec must contain: the target (paths), the change, constraints, what the worker may edit, and the evidence that proves it is done. Say whether a non-zero exit means failure or is the deliverable. Never write "as discussed" — the worker cannot see this conversation.
+
+## Rules
+
+- **Never poll** with `sleep` loops or repeated `worker_list` calls. `orchestra_wait` blocks; otherwise Orca-style wake-ups arrive as messages.
+- Keep **at most 4** workers running unless the user asks for more (`maxConcurrency`).
+- Do not delegate the *decision* to a worker. Workers implement and report; you decide.
+- A worker owns its task while it runs. Do not edit the same files it is editing.
+- `worker_stop` is for abandoned work. A stopped task returns to `pending` and can be dispatched again.
+- Do not mark a reported failure as done. `task_update status=failed` and report the blocker.
+- If a worker asks something only the user can answer, ask the user first; answer the worker only once you know.
+
+## Configuration
+
+`~/.pi/agent/orchestra.json` (global) and `.pi/orchestra.json` (project wins):
+
+```json
+{
+  "maxConcurrency": 4,
+  "defaultAgent": "worker",
+  "inheritModel": true,
+  "timeoutMs": 900000,
+  "keepOpen": true,
+  "notifyOnSettle": true,
+  "agents": { "reviewer": { "model": "anthropic/claude-sonnet-4-5", "tools": "read,grep,ls" } }
+}
+```
+
+Agents are markdown files with frontmatter in `~/.pi/agent/agents/` and `.pi/agents/` (same format as pi's subagent example). A worker inherits your model when the agent names none and `inheritModel` is true.
+
+State, logs and prompts live in `.pi/orchestra/` (git-ignored by the extension itself).

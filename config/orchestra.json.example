@@ -1,0 +1,20 @@
+{
+  "maxConcurrency": 4,
+  "defaultAgent": "worker",
+  "inheritModel": true,
+  "timeoutMs": 900000,
+  "keepOpen": true,
+  "notifyOnSettle": true,
+  "sessionMode": "no-session",
+  "agents": {
+    "reviewer": {
+      "model": "anthropic/claude-sonnet-4-5",
+      "thinking": "high",
+      "tools": ["read", "grep", "find", "ls", "bash"]
+    },
+    "scout": {
+      "model": "anthropic/claude-haiku-4-5",
+      "tools": ["read", "grep", "find", "ls"]
+    }
+  }
+}

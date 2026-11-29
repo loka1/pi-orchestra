@@ -1,0 +1,7 @@
+.git/
+.github/
+wiki/
+scripts/
+*.log
+.DS_Store
+tsconfig.json

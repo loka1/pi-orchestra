@@ -1,0 +1,54 @@
+{
+  "name": "@loka1/pi-orchestra",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Orchestrate pi worker agents from inside pi: runs, tasks, dispatches, wake-ups, questions and gates. No external runtime.",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "orchestration",
+    "orchestra",
+    "agents",
+    "subagents",
+    "workers",
+    "dispatch"
+  ],
+  "license": "MIT",
+  "author": "loka1",
+  "homepage": "https://github.com/loka1/pi-orchestra#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/loka1/pi-orchestra.git"
+  },
+  "bugs": {
+    "url": "https://github.com/loka1/pi-orchestra/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "extensions",
+    "skills",
+    "config",
+    "assets",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/orchestra.ts"
+    ],
+    "skills": [
+      "./skills"
+    ],
+    "image": "https://raw.githubusercontent.com/loka1/pi-orchestra/main/assets/preview.png"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "smoke": "node scripts/smoke.mjs"
+  }
+}

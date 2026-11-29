@@ -1,0 +1,143 @@
+/**
+ * Configuration loading.
+ *
+ * Merge order (later wins):
+ *   1. built-in defaults
+ *   2. ~/.pi/agent/orchestra.json      (global)
+ *   3. <project>/.pi/orchestra.json    (project-local)
+ */
+
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+
+export type SessionMode = "no-session" | "session";
+
+export interface AgentOverride {
+	model?: string;
+	thinking?: string;
+	tools?: string[];
+}
+
+export interface OrchestraConfig {
+	/** Maximum number of concurrently running workers. */
+	maxConcurrency: number;
+	/** Agent used when a dispatch does not name one. */
+	defaultAgent: string;
+	/** Let workers inherit the coordinator's model/thinking when the agent has none. */
+	inheritModel: boolean;
+	/** Hard limit for one worker before it is stopped. */
+	timeoutMs: number;
+	/** Keep a settled worker's process alive so the user can keep chatting with it. */
+	keepOpen: boolean;
+	/** Wake the coordinator when a worker settles. */
+	notifyOnSettle: boolean;
+	/** Override the pi executable used to spawn workers. */
+	workerCommand?: string;
+	/** Where state, logs and mail live. Defaults to <cwd>/.pi/orchestra. */
+	stateDir?: string;
+	/** Give workers a persistent session so they can be resumed with `pi --resume`. */
+	sessionMode: SessionMode;
+	/**
+	 * Start workers with `--no-extensions` plus this extension only. Keeps workers free of
+	 * MCP servers, interactive gates and other extensions the coordinator has loaded.
+	 */
+	workerIsolation: boolean;
+	/** Per-agent overrides applied on top of the agent markdown frontmatter. */
+	agents: Record<string, AgentOverride>;
+}
+
+export const DEFAULT_CONFIG: OrchestraConfig = {
+	maxConcurrency: 4,
+	defaultAgent: "worker",
+	inheritModel: true,
+	timeoutMs: 15 * 60 * 1000,
+	keepOpen: false,
+	notifyOnSettle: true,
+	sessionMode: "no-session",
+	workerIsolation: true,
+	agents: {},
+};
+
+export interface ConfigSource {
+	path: string;
+	scope: "global" | "project";
+}
+
+function readJson(path: string): Record<string, unknown> | undefined {
+	try {
+		if (!existsSync(path)) return undefined;
+		const raw = readFileSync(path, "utf8");
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+		return parsed as Record<string, unknown>;
+	} catch {
+		return undefined;
+	}
+}
+
+function coerce(base: OrchestraConfig, patch: Record<string, unknown>): OrchestraConfig {
+	const next: OrchestraConfig = { ...base, agents: { ...base.agents } };
+
+	if (typeof patch.maxConcurrency === "number" && patch.maxConcurrency > 0) {
+		next.maxConcurrency = Math.floor(patch.maxConcurrency);
+	}
+	if (typeof patch.defaultAgent === "string" && patch.defaultAgent.trim()) next.defaultAgent = patch.defaultAgent.trim();
+	if (typeof patch.inheritModel === "boolean") next.inheritModel = patch.inheritModel;
+	if (typeof patch.timeoutMs === "number" && patch.timeoutMs > 0) next.timeoutMs = patch.timeoutMs;
+	if (typeof patch.keepOpen === "boolean") next.keepOpen = patch.keepOpen;
+	if (typeof patch.notifyOnSettle === "boolean") next.notifyOnSettle = patch.notifyOnSettle;
+	if (typeof patch.workerCommand === "string" && patch.workerCommand.trim()) {
+		next.workerCommand = patch.workerCommand.trim();
+	}
+	if (typeof patch.stateDir === "string" && patch.stateDir.trim()) next.stateDir = patch.stateDir.trim();
+	if (patch.sessionMode === "no-session" || patch.sessionMode === "session") next.sessionMode = patch.sessionMode;
+	if (typeof patch.workerIsolation === "boolean") next.workerIsolation = patch.workerIsolation;
+
+	if (patch.agents && typeof patch.agents === "object" && !Array.isArray(patch.agents)) {
+		for (const [name, value] of Object.entries(patch.agents as Record<string, unknown>)) {
+			if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+			const entry = value as Record<string, unknown>;
+			const override: AgentOverride = { ...(next.agents[name] ?? {}) };
+			if (typeof entry.model === "string") override.model = entry.model;
+			if (typeof entry.thinking === "string") override.thinking = entry.thinking;
+			if (typeof entry.tools === "string") {
+				override.tools = entry.tools
+					.split(",")
+					.map((tool) => tool.trim())
+					.filter(Boolean);
+			} else if (Array.isArray(entry.tools)) {
+				override.tools = entry.tools.filter((tool): tool is string => typeof tool === "string");
+			}
+			next.agents[name] = override;
+		}
+	}
+
+	return next;
+}
+
+export function configPaths(cwd: string): ConfigSource[] {
+	return [
+		{ path: join(homedir(), ".pi", "agent", "orchestra.json"), scope: "global" },
+		{ path: join(resolve(cwd), ".pi", "orchestra.json"), scope: "project" },
+	];
+}
+
+export function loadConfig(cwd: string): { config: OrchestraConfig; sources: string[] } {
+	let config = DEFAULT_CONFIG;
+	const sources: string[] = [];
+
+	for (const source of configPaths(cwd)) {
+		const patch = readJson(source.path);
+		if (!patch) continue;
+		config = coerce(config, patch);
+		sources.push(source.path);
+	}
+
+	return { config, sources };
+}
+
+export function resolveStateDir(cwd: string, config: OrchestraConfig): string {
+	const dir = config.stateDir ? resolve(cwd, config.stateDir) : join(resolve(cwd), ".pi", "orchestra");
+	return dir;
+}

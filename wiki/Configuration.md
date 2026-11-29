@@ -1,0 +1,74 @@
+# Configuration
+
+Configuration is merged from JSON files, project over global:
+
+| File | Scope |
+| --- | --- |
+| `~/.pi/agent/orchestra.json` | Global |
+| `.pi/orchestra.json` | Project-local (wins) |
+
+Missing keys fall back to the defaults below. Unknown keys are ignored. A broken
+file is ignored as a whole, so a typo never stops pi from starting.
+
+```json
+{
+  "maxConcurrency": 4,
+  "defaultAgent": "worker",
+  "inheritModel": true,
+  "timeoutMs": 900000,
+  "keepOpen": true,
+  "notifyOnSettle": true,
+  "workerIsolation": true,
+  "sessionMode": "no-session",
+  "agents": {
+    "reviewer": { "model": "anthropic/claude-sonnet-4-5", "thinking": "high", "tools": ["read", "grep", "ls"] }
+  }
+}
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `maxConcurrency` | `4` | Maximum simultaneously running workers. `worker_start` refuses to exceed it. |
+| `defaultAgent` | `"worker"` | Agent used when a dispatch names none. |
+| `inheritModel` | `true` | Workers inherit the coordinator's model when the agent names none. |
+| `timeoutMs` | `900000` | Hard limit per worker. On expiry the worker is stopped and marked `timeout`. |
+| `keepOpen` | `true` | Keep a settled worker alive so `orchestra_send` can hand it follow-up work. `false` reaps it on settle. |
+| `notifyOnSettle` | `true` | Wake the coordinator when a worker settles or asks a question. |
+| `workerIsolation` | `true` | Start workers with `--no-extensions -e <this extension>`: no MCP, no other extensions, no interactive gates, no recursive dispatch. |
+| `sessionMode` | `"no-session"` | `"session"` keeps worker sessions in pi's session store so `pi --resume` can reopen one. |
+| `workerCommand` | *(auto)* | Explicit pi executable for workers. Auto-detection uses the running runtime, then `pi`. |
+| `stateDir` | `.pi/orchestra` | Where `state.json`, `logs/`, `mail/` and `prompts/` live. |
+| `agents` | `{}` | Per-agent overrides of model, thinking level or tool list. |
+
+## State directory
+
+```text
+.pi/orchestra/
+├── .gitignore          # "*" — created automatically
+├── state.json          # runs, tasks, dispatches, gates
+├── logs/<dispatch>.jsonl
+├── mail/<dispatch>/q_*.json, q_*.answer.json
+└── prompts/<dispatch>.md  # the agent system prompt passed with --append-system-prompt
+```
+
+Nothing outside this directory is written, except worker sessions when
+`sessionMode` is `"session"`.
+
+## Models and thinking
+
+Resolution order for a worker's model:
+
+1. `model` passed to `orchestra action=worker_start`
+2. `agents.<name>.model` in config
+3. `model` in the agent markdown frontmatter
+4. the coordinator's current model, when `inheritModel` is true
+
+`thinking` resolves the same way through `--thinking`.
+
+## Isolation trade-off
+
+`workerIsolation: true` gives clean, fast workers: only built-in tools plus
+`orchestra_ask`. If a worker needs an extension that registers a provider or a
+tool (codemode, MCP, a custom provider), set `"workerIsolation": false`. Workers
+then load your full extension stack, and interactive dialogs are auto-cancelled
+because workers are headless.

@@ -1,0 +1,92 @@
+# Workers
+
+A worker is a separate `pi` process started in RPC mode. It has its own context
+window, tools, model and session, works in the coordinator's directory, and
+reports back exactly once per run (or once per follow-up).
+
+## Lifecycle
+
+```text
+starting → running → (question ↔ running)* → settled
+                 └→ stopped | failed | timeout | lost
+```
+
+| Status | Meaning |
+|---|---|
+| `starting` | Process spawned, prompt not yet accepted. |
+| `running` | Working; events streaming into the log. |
+| `question` | Blocked on `orchestra_ask` until answered. |
+| `settled` | `agent_settled` observed; report captured. |
+| `stopped` | Aborted by `worker_stop`, `/orchestra stop`, or shutdown. |
+| `failed` | Process exited without settling, or the prompt was rejected. |
+| `timeout` | `timeoutMs` expired; the process was stopped. |
+| `lost` | State said running, but a coordinator restart left no process. |
+
+## What a worker receives
+
+1. `--append-system-prompt .pi/orchestra/prompts/<dispatch>.md` when the agent
+   defines a system prompt.
+2. A preamble with its dispatch id, run name, working directory and the task.
+3. Rules: work autonomously, ask via `orchestra_ask` for decisions that belong to
+   the coordinator, never delegate, and end with a short report of changes,
+   evidence and open items.
+4. The tools of its agent (plus `orchestra_ask`), or every built-in tool when the
+   agent has no `tools` list.
+
+## Agents
+
+```markdown
+---
+name: reviewer
+description: Read-only code review
+tools: read, grep, find, ls
+model: anthropic/claude-sonnet-4-5
+thinking: high
+---
+You review code and report findings ordered by severity. You do not edit files.
+```
+
+- `~/.pi/agent/agents/*.md` — user agents
+- `.pi/agents/*.md` — project agents (override user agents with the same name)
+
+`name` defaults to the file name. `description`, `tools`, `model` and `thinking`
+are optional.
+
+## Writing a task spec
+
+A spec must be self-contained — the worker cannot see the coordinator's
+conversation:
+
+- the target (paths, symbols, endpoints)
+- the change to make
+- constraints (style, dependencies, what not to touch)
+- what the worker may edit
+- the evidence that proves it is done (a command, a test, a diff)
+- whether a non-zero exit is a failure or the deliverable
+
+## Questions
+
+```text
+worker:              orchestra_ask question="Migrate or keep the old table?"
+coordinator (wake):  ? Worker dispatch_ab12 is blocked on a question
+coordinator:         orchestra_answer questionId=q_9f3c1a2b answer="Keep it, add a view."
+worker:              resumes with the answer
+```
+
+The question is a file in `.pi/orchestra/mail/<dispatch>/`. The coordinator polls
+once a second, records the gate in state, and messages the model. `orchestra_wait`
+returns as soon as a gate appears, so a blocked worker never deadlocks a wait.
+
+## Steering
+
+- Running worker: `orchestra_send` queues a steering message, delivered after the
+  current assistant turn's tool calls.
+- Settled worker with `keepOpen: true`: the message starts a follow-up turn in the
+  same context; the task reopens and the worker reports again.
+
+## Limits
+
+- `maxConcurrency` running workers (default 4).
+- `timeoutMs` per worker (default 15 minutes).
+- Output kept for the coordinator: the dispatch report is capped at 4000
+  characters; the full log stays on disk.

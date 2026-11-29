@@ -1,0 +1,1190 @@
+/**
+ * pi-orchestra
+ *
+ * Orchestration inside pi, with no external runtime: a coordinator session
+ * (you) spawns worker sessions (`pi --mode rpc`), assigns them tasks, steers
+ * them, answers their questions and collects their results.
+ *
+ * Concepts (deliberately close to Orca's orchestration model):
+ *   Run        a unit of work with a name and a goal
+ *   Task       one unit of work inside a run, optionally depending on other tasks
+ *   Dispatch   one worker process working on a task (or a free-form spec)
+ *   Gate       a question a worker is blocked on
+ *
+ * Every worker is a full pi session with its own context window, tools, model
+ * and session log, so the coordinator stays small.
+ *
+ * This file is the extension entry point. `extensions/lib/*` holds the pure
+ * state, mail, process and formatting layers.
+ */
+
+import { StringEnum } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { type AgentScope, discoverAgents, findAgent } from "./lib/agents.ts";
+import { type OrchestraConfig, DEFAULT_CONFIG, loadConfig, resolveStateDir } from "./lib/config.ts";
+import { type Dispatch, type Gate, type OrchestraState, type Task, activeRun, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, nowIso, refreshTaskReadiness, runOf, saveState, storePaths } from "./lib/state.ts";
+import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
+import { readTranscript, transcriptText } from "./lib/log.ts";
+import {
+	dispatchGlyph,
+	dispatchReport,
+	formatCost,
+	formatTokens,
+	liveDispatches,
+	questionReport,
+	runSummary,
+	shortId,
+	statusLine,
+	tasksTable,
+	widgetLines,
+	workersTable,
+} from "./lib/format.ts";
+import { type PiInvocation, WorkerProcess, getPiInvocation } from "./lib/worker.ts";
+
+const COORDINATOR_ACTIONS = [
+	"status",
+	"run_create",
+	"run_list",
+	"run_use",
+	"task_create",
+	"task_list",
+	"task_update",
+	"worker_start",
+	"worker_list",
+	"worker_show",
+	"worker_read",
+	"worker_stop",
+	"worker_keep_open",
+	"worker_send",
+	"wait",
+	"answer",
+	"gate_list",
+	"reset",
+] as const;
+
+/** Tool result helper: one text block plus structured details for branching/rendering. */
+function textResult(text: string, details: Record<string, unknown> = {}) {
+	return { content: [{ type: "text" as const, text }], details };
+}
+
+/** Command helper: show text in the transcript and, when available, as a notification. */
+function notify(ctx: ExtensionContext, text: string, level: "info" | "warning" | "error" = "info"): void {
+	if (ctx.hasUI) {
+		try {
+			ctx.ui.notify(text, level);
+			return;
+		} catch {
+			// Fall through to a plain message.
+		}
+	}
+	process.stdout.write(`${text}\n`);
+}
+
+// ---------------------------------------------------------------------------
+// entry point
+// ---------------------------------------------------------------------------
+
+export default function orchestraExtension(pi: ExtensionAPI): void {
+	if (process.env.PI_ORCHESTRA_WORKER === "1") {
+		registerWorkerTools(pi);
+		return;
+	}
+	registerCoordinator(pi);
+}
+
+// ---------------------------------------------------------------------------
+// worker side
+// ---------------------------------------------------------------------------
+
+function registerWorkerTools(pi: ExtensionAPI): void {
+	const root = process.env.PI_ORCHESTRA_ROOT;
+	const dispatchId = process.env.PI_ORCHESTRA_DISPATCH;
+	if (!root || !dispatchId) return;
+
+	const timeoutDefault = Number(process.env.PI_ORCHESTRA_ANSWER_TIMEOUT_MS ?? 15 * 60 * 1000);
+
+	pi.registerTool({
+		name: "orchestra_ask",
+		label: "Ask coordinator",
+		description:
+			"Ask the orchestrator that dispatched you a question and block until it answers. Use this for a decision you should not make alone, or missing information. Ask one focused question at a time.",
+		promptSnippet: "Ask the orchestrator a blocking question when you need a decision",
+		promptGuidelines: [
+			"Use orchestra_ask when a decision belongs to the orchestrator (scope, destructive changes, missing credentials) instead of guessing.",
+			"Use orchestra_ask with a single focused question; do not ask several unrelated questions in one call.",
+		],
+		parameters: Type.Object({
+			question: Type.String({ description: "One focused question for the orchestrator." }),
+			options: Type.Optional(
+				Type.Array(Type.String(), { description: "Optional list of acceptable answers to choose from." }),
+			),
+			timeoutMs: Type.Optional(Type.Number({ description: "How long to wait for an answer (default 15m)." })),
+		}),
+		async execute(_toolCallId, params, signal) {
+			const entry = postQuestion(root, dispatchId, params.question, params.options);
+			const outcome = await waitForAnswer(root, dispatchId, entry.id, {
+				timeoutMs: params.timeoutMs ?? timeoutDefault,
+				signal,
+			});
+			if ("answer" in outcome) {
+				return {
+					content: [{ type: "text" as const, text: outcome.answer }],
+					details: { questionId: entry.id, answer: outcome.answer },
+				};
+			}
+			return {
+				content: [
+					{
+						type: "text" as const,
+						text:
+							outcome.reason === "aborted"
+								? "The question was cancelled before the orchestrator answered."
+								: "No answer arrived before the timeout. Continue with your best judgement and say so in your report.",
+					},
+				],
+				details: { questionId: entry.id, reason: outcome.reason },
+				isError: true,
+			};
+		},
+	});
+}
+
+// ---------------------------------------------------------------------------
+// coordinator side
+// ---------------------------------------------------------------------------
+
+interface Runtime {
+	ready: boolean;
+	cwd: string;
+	root: string;
+	config: OrchestraConfig;
+	state: OrchestraState;
+	workers: Map<string, WorkerProcess>;
+	finalized: Set<string>;
+	pollTimer?: NodeJS.Timeout;
+	uiTimer?: NodeJS.Timeout;
+	uiDirty: boolean;
+	lastWidget?: string;
+	watchId?: string;
+	agentScope: AgentScope;
+}
+
+function registerCoordinator(pi: ExtensionAPI): void {
+	const runtime: Runtime = {
+		ready: false,
+		cwd: process.cwd(),
+		root: "",
+		config: DEFAULT_CONFIG,
+		state: { version: 1, seq: 0, runs: {}, tasks: {}, dispatches: {}, gates: {} },
+		workers: new Map(),
+		finalized: new Set(),
+		uiDirty: true,
+		agentScope: "both",
+	};
+
+	function ready(cwd: string): Runtime {
+		if (runtime.ready) return runtime;
+		runtime.cwd = cwd;
+		runtime.config = loadConfig(cwd).config;
+		runtime.root = resolveStateDir(cwd, runtime.config);
+		ensureStore(runtime.root);
+		runtime.state = loadState(runtime.root);
+		markInterruptedDispatches();
+		runtime.ready = true;
+		startTimers();
+		return runtime;
+	}
+
+	/** Dispatches left "running" by a previous coordinator process cannot be reached any more. */
+	function markInterruptedDispatches(): void {
+		let changed = false;
+		for (const dispatch of Object.values(runtime.state.dispatches)) {
+			if (isTerminalStatus(dispatch.status)) continue;
+			if (runtime.workers.has(dispatch.id)) continue;
+			dispatch.status = "lost";
+			dispatch.endedAt = nowIso();
+			dispatch.error = "Coordinator restarted; this worker's process is not attached to the current session.";
+			if (dispatch.taskId && runtime.state.tasks[dispatch.taskId]?.status === "running") {
+				const task = runtime.state.tasks[dispatch.taskId];
+				task.status = "failed";
+				task.error = "Worker lost after coordinator restart.";
+				task.updatedAt = nowIso();
+			}
+			changed = true;
+		}
+		if (changed) {
+			refreshTaskReadiness(runtime.state);
+			saveState(runtime.root, runtime.state);
+		}
+	}
+
+	function startTimers(): void {
+		if (runtime.pollTimer) return;
+		runtime.pollTimer = setInterval(() => void pollMail(), 1000);
+		runtime.pollTimer.unref?.();
+		runtime.uiTimer = setInterval(() => {
+			if (!runtime.uiDirty && !runtime.watchId) return;
+			runtime.uiDirty = false;
+			refreshUI(lastCtx);
+		}, 500);
+		runtime.uiTimer.unref?.();
+	}
+
+	function stopTimers(): void {
+		if (runtime.pollTimer) clearInterval(runtime.pollTimer);
+		if (runtime.uiTimer) clearInterval(runtime.uiTimer);
+		runtime.pollTimer = undefined;
+		runtime.uiTimer = undefined;
+	}
+
+	let lastCtx: ExtensionContext | undefined;
+
+	function persist(): void {
+		saveState(runtime.root, runtime.state);
+		runtime.uiDirty = true;
+	}
+
+	function refreshUI(ctx: ExtensionContext | undefined): void {
+		if (!ctx?.hasUI) return;
+		try {
+			ctx.ui.setStatus("orchestra", statusLine(runtime.state, activeRun(runtime.state)));
+			const lines = runtime.watchId ? watchLines(runtime.watchId) : widgetLines(runtime.state, activeRun(runtime.state));
+			const key = lines.join("\n");
+			if (key !== runtime.lastWidget) {
+				runtime.lastWidget = key;
+				ctx.ui.setWidget("orchestra", lines.length > 0 ? lines : undefined);
+			}
+		} catch {
+			// UI is best effort (print/rpc modes have no widget surface).
+		}
+	}
+
+	function watchLines(id: string): string[] {
+		const dispatch = runtime.state.dispatches[id];
+		if (!dispatch) return [`no dispatch ${id}`];
+		const entries = readTranscript(logPath(dispatch.id), 12);
+		return [
+			`${dispatchGlyph(dispatch)} ${dispatch.agent} ${shortId(dispatch.id)} ${dispatch.status}`,
+			...transcriptText(entries).split("\n").slice(-12),
+		];
+	}
+
+	function logPath(dispatchId: string): string {
+		return join(storePaths(runtime.root).logsDir, `${dispatchId}.jsonl`);
+	}
+
+	// -- mail / questions ---------------------------------------------------
+
+	async function pollMail(): Promise<void> {
+		if (!runtime.ready) return;
+		let changed = false;
+		for (const question of pendingQuestions(runtime.root)) {
+			if (runtime.state.gates[question.id]) continue;
+			const dispatch = runtime.state.dispatches[question.dispatchId];
+			if (!dispatch) continue;
+			const gate: Gate = {
+				id: question.id,
+				runId: dispatch.runId,
+				dispatchId: question.dispatchId,
+				question: question.question,
+				options: question.options,
+				status: "pending",
+				createdAt: question.createdAt,
+			};
+			runtime.state.gates[gate.id] = gate;
+			if (!isTerminalStatus(dispatch.status)) dispatch.status = "question";
+			changed = true;
+			wake(questionReport(gate), "orchestra-question", { gateId: gate.id, dispatchId: gate.dispatchId });
+		}
+		if (changed) persist();
+	}
+
+	function wake(content: string, customType: string, details: Record<string, unknown>): void {
+		try {
+			pi.sendMessage(
+				{ customType, content, display: true, details },
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+		} catch {
+			// A wake-up must never break worker bookkeeping.
+		}
+	}
+
+	function answerGate(questionId: string, answer: string): Gate {
+		const gate = runtime.state.gates[questionId];
+		if (!gate) throw new Error(`Unknown question ${questionId}. Use action=gate_list to see pending questions.`);
+		if (gate.status === "answered") throw new Error(`Question ${questionId} was already answered.`);
+		writeAnswer(runtime.root, gate.dispatchId, gate.id, answer);
+		gate.status = "answered";
+		gate.answer = answer;
+		gate.answeredAt = nowIso();
+		const dispatch = runtime.state.dispatches[gate.dispatchId];
+		if (dispatch && dispatch.status === "question") dispatch.status = "running";
+		persist();
+		return gate;
+	}
+
+	// -- workers ------------------------------------------------------------
+
+	function resolveAgent(cwd: string, name?: string): ReturnType<typeof findAgent> {
+		const agentName = name?.trim() || runtime.config.defaultAgent;
+		return findAgent(cwd, agentName, runtime.agentScope);
+	}
+
+	function agentNames(cwd: string): string {
+		const names = discoverAgents(cwd, runtime.agentScope).map((agent) => agent.name);
+		return names.length > 0 ? names.join(", ") : "none (create ~/.pi/agent/agents/<name>.md)";
+	}
+
+	/**
+	 * The coordinator's model, in the form pi itself stores in settings (`defaultModel`).
+	 * Passing the bare id keeps working when a provider is registered by an extension that
+	 * `--no-extensions` disabled in the worker.
+	 */
+	function currentModel(ctx: ExtensionContext | undefined): string | undefined {
+		const model = ctx?.model as { id?: string } | undefined;
+		return model?.id || undefined;
+	}
+
+	function buildArgs(input: {
+		model?: string;
+		thinking?: string;
+		tools?: string[];
+		systemPromptPath?: string;
+	}): string[] {
+		const args = ["--mode", "rpc"];
+		if (runtime.config.sessionMode === "no-session") args.push("--no-session");
+		if (runtime.config.workerIsolation) {
+			// Load this extension only: no MCP servers, no other extensions, no interactive gates.
+			args.push("--no-extensions", "-e", selfExtensionPath());
+		}
+		if (input.model) args.push("--model", input.model);
+		if (input.thinking) args.push("--thinking", input.thinking);
+		if (input.tools && input.tools.length > 0) {
+			const tools = new Set(input.tools);
+			tools.add("orchestra_ask");
+			args.push("--tools", [...tools].join(","));
+		}
+		if (input.systemPromptPath) args.push("--append-system-prompt", input.systemPromptPath);
+		return args;
+	}
+
+	/** Absolute path of this extension file, used to load it explicitly into isolated workers. */
+	function selfExtensionPath(): string {
+		try {
+			return fileURLToPath(import.meta.url);
+		} catch {
+			return join(process.cwd(), "extensions", "orchestra.ts");
+		}
+	}
+
+	async function startWorker(input: {
+		ctx: ExtensionContext;
+		spec: string;
+		agentName?: string;
+		taskId?: string;
+		model?: string;
+		thinking?: string;
+		tools?: string[];
+	}): Promise<{ dispatch: Dispatch; worker: WorkerProcess }> {
+		const cwd = runtime.cwd;
+		const live = liveDispatches(runtime.state, activeRun(runtime.state)?.id);
+		if (live.length >= runtime.config.maxConcurrency) {
+			throw new Error(
+				`Concurrency limit reached (${runtime.config.maxConcurrency} workers running). Wait for one to settle or raise maxConcurrency in .pi/orchestra.json.`,
+			);
+		}
+
+		const run = runOf(runtime.state);
+		let task: Task | undefined;
+		if (input.taskId) {
+			task = runtime.state.tasks[input.taskId];
+			if (!task) throw new Error(`Unknown task ${input.taskId}.`);
+			if (task.status === "running") throw new Error(`Task ${task.title} is already running (${task.dispatchId}).`);
+			if (task.status === "done") throw new Error(`Task ${task.title} is already done.`);
+			if (task.status === "blocked") throw new Error(`Task ${task.title} is blocked by a failed dependency.`);
+		}
+
+		const agentName = input.agentName?.trim() || task?.agent || runtime.config.defaultAgent;
+		const agent = resolveAgent(cwd, agentName);
+		if (!agent) {
+			throw new Error(`Unknown agent "${agentName}". Available agents: ${agentNames(cwd)}.`);
+		}
+
+		const override = runtime.config.agents[agent.name] ?? {};
+		const model =
+			input.model ??
+			override.model ??
+			agent.model ??
+			(runtime.config.inheritModel ? currentModel(input.ctx) : undefined);
+		const thinking = input.thinking ?? override.thinking ?? agent.thinking;
+		const tools = input.tools ?? override.tools ?? agent.tools;
+
+		const spec = input.spec.trim();
+		if (!spec) throw new Error("A worker needs a non-empty spec.");
+
+		const dispatch = createDispatch(runtime.state, {
+			runId: run.id,
+			taskId: task?.id,
+			agent: agent.name,
+			spec,
+			model,
+			thinking,
+			tools,
+			keepOpen: runtime.config.keepOpen,
+		});
+
+		let systemPromptPath: string | undefined;
+		if (agent.systemPrompt.trim()) {
+			const promptsDir = join(runtime.root, "prompts");
+			mkdirSync(promptsDir, { recursive: true });
+			systemPromptPath = join(promptsDir, `${dispatch.id}.md`);
+			writeFileSync(systemPromptPath, `${agent.systemPrompt}\n`, "utf8");
+		}
+
+		const invocation: PiInvocation = getPiInvocation(
+			buildArgs({ model, thinking, tools, systemPromptPath }),
+			runtime.config.workerCommand,
+		);
+
+		const worker = new WorkerProcess({
+			cwd,
+			command: invocation.command,
+			args: invocation.args,
+			env: {
+				PI_ORCHESTRA_WORKER: "1",
+				PI_ORCHESTRA_ROOT: runtime.root,
+				PI_ORCHESTRA_DISPATCH: dispatch.id,
+				PI_ORCHESTRA_RUN: run.id,
+				PI_ORCHESTRA_COORDINATOR_PID: String(process.pid),
+			},
+			logPath: logPath(dispatch.id),
+			timeoutMs: runtime.config.timeoutMs,
+			onEvent: (event) => {
+				const current = runtime.state.dispatches[dispatch.id];
+				if (!current) return;
+				if (event.type === "tool_execution_start" && typeof event.toolName === "string") {
+					current.lastToolCall = event.toolName;
+				}
+				current.usage = { ...worker.usage };
+				runtime.uiDirty = true;
+			},
+			onSettled: () => void finalize(dispatch.id),
+			onExit: () => void finalize(dispatch.id),
+			onTimeout: () => {
+				const current = runtime.state.dispatches[dispatch.id];
+				if (current && !isTerminalStatus(current.status)) current.status = "timeout";
+				persist();
+			},
+		});
+
+		runtime.workers.set(dispatch.id, worker);
+		try {
+			worker.start();
+		} catch (error) {
+			dispatch.status = "failed";
+			dispatch.error = error instanceof Error ? error.message : String(error);
+			dispatch.endedAt = nowIso();
+			persist();
+			throw error;
+		}
+
+		dispatch.pid = worker.pid;
+		dispatch.status = "running";
+		if (worker.pid === undefined) dispatch.pid = undefined;
+		persist();
+
+		const prompt = workerPreamble(dispatch, run.name, cwd, spec);
+		try {
+			await worker.prompt(prompt);
+		} catch (error) {
+			dispatch.status = "failed";
+			dispatch.error = error instanceof Error ? error.message : String(error);
+			await worker.stop();
+			persist();
+			throw error;
+		}
+
+		return { dispatch, worker };
+	}
+
+	function workerPreamble(dispatch: Dispatch, runName: string, cwd: string, spec: string): string {
+		return [
+			`You are worker ${dispatch.id} (agent "${dispatch.agent}") in run "${runName}", dispatched by a pi orchestrator.`,
+			`Working directory: ${cwd}`,
+			"",
+			"## Task",
+			spec,
+			"",
+			"## Rules",
+			"- Work autonomously; you own this task until you report back.",
+			"- If you need a decision that belongs to the orchestrator, call `orchestra_ask` with one focused question. It blocks until the orchestrator answers.",
+			"- Do not start other workers or delegate; report back instead.",
+			"- Finish with a short report: what you changed, evidence (commands and key output), and anything unfinished.",
+		].join("\n");
+	}
+
+	async function finalize(dispatchId: string): Promise<void> {
+		if (runtime.finalized.has(dispatchId)) return;
+		const dispatch = runtime.state.dispatches[dispatchId];
+		const worker = runtime.workers.get(dispatchId);
+		if (!dispatch || !worker) return;
+		// Wait a tick so a settle event that lands together with exit is observed first.
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		if (runtime.finalized.has(dispatchId)) return;
+		runtime.finalized.add(dispatchId);
+
+		const text = await worker.lastText();
+		dispatch.usage = { ...worker.usage };
+		dispatch.summary = text || undefined;
+		dispatch.endedAt = nowIso();
+		dispatch.settledAt = worker.settled ? nowIso() : undefined;
+		dispatch.exitCode = worker.exitCode;
+		dispatch.signal = worker.exitSignal;
+		dispatch.aborted = worker.aborted;
+
+		if (dispatch.status === "timeout") {
+			// keep timeout
+		} else if (worker.settled) {
+			dispatch.status = worker.aborted ? "stopped" : "settled";
+		} else if (worker.killed) {
+			dispatch.status = "stopped";
+		} else {
+			dispatch.status = "failed";
+			dispatch.error ??= worker.getStderr().trim().split("\n").slice(-3).join("\n") || "Worker exited before settling.";
+		}
+
+		if (dispatch.taskId) {
+			const task = runtime.state.tasks[dispatch.taskId];
+			if (task) {
+				if (dispatch.status === "settled") {
+					task.status = "done";
+					task.result = text || undefined;
+				} else if (dispatch.status === "stopped") {
+					task.status = "pending";
+					task.dispatchId = undefined;
+				} else {
+					task.status = "failed";
+					task.error = dispatch.error ?? dispatch.status;
+				}
+				task.updatedAt = nowIso();
+			}
+		}
+		refreshTaskReadiness(runtime.state);
+		persist();
+
+		if (!runtime.config.keepOpen) {
+			await worker.stop();
+			runtime.workers.delete(dispatchId);
+		}
+
+		if (runtime.config.notifyOnSettle) {
+			const task = dispatch.taskId ? runtime.state.tasks[dispatch.taskId] : undefined;
+			wake(dispatchReport(dispatch, task, text), "orchestra", {
+				dispatchId,
+				status: dispatch.status,
+				usage: dispatch.usage,
+			});
+		}
+	}
+
+	// -- tools --------------------------------------------------------------
+
+	pi.registerTool({
+		name: "orchestra",
+		label: "Orchestra",
+		description:
+			"Orchestrate worker agents from inside pi. Manage the active run, its tasks and its worker dispatches: start workers, list/inspect/read/stop them, answer their questions, and reset state. Prefer one tool call per action.",
+		promptSnippet: "Coordinate pi worker agents: runs, tasks, dispatches, questions",
+		promptGuidelines: [
+			"Use orchestra action=worker_start to start a pi worker agent for a self-contained task; give each worker a complete spec with a definition of done.",
+			"Use orchestra action=worker_list before starting more workers, and keep at most 4 running unless the user asks otherwise.",
+			"Use orchestra_wait instead of polling: it blocks until a worker settles or the timeout fires.",
+			"Use orchestra_answer when a worker is blocked on a question (see action=gate_list).",
+			"Use orchestra_send to steer a running worker or to give a settled one follow-up work.",
+		],
+		parameters: Type.Object({
+			action: StringEnum(COORDINATOR_ACTIONS),
+			runId: Type.Optional(Type.String()),
+			name: Type.Optional(Type.String()),
+			goal: Type.Optional(Type.String()),
+			taskId: Type.Optional(Type.String()),
+			title: Type.Optional(Type.String()),
+			description: Type.Optional(Type.String()),
+			agent: Type.Optional(Type.String()),
+			model: Type.Optional(Type.String()),
+			thinking: Type.Optional(Type.String()),
+			tools: Type.Optional(Type.Array(Type.String())),
+			spec: Type.Optional(Type.String()),
+			dispatch: Type.Optional(Type.String()),
+			questionId: Type.Optional(Type.String()),
+			answer: Type.Optional(Type.String()),
+			status: Type.Optional(Type.String()),
+			deps: Type.Optional(Type.Array(Type.String())),
+			timeoutMs: Type.Optional(Type.Number()),
+			tailLines: Type.Optional(Type.Number()),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			lastCtx = ctx;
+			ready(ctx.cwd);
+
+			switch (params.action) {
+				case "status": {
+					const run = activeRun(runtime.state);
+					if (!run) {
+						return textResult(
+							`orchestra: no run yet. Create one with action=run_create, then add tasks with action=task_create. Agents: ${agentNames(ctx.cwd)}.`,
+						);
+					}
+					const body = [
+						runSummary(runtime.state, run),
+						"",
+						"## Tasks",
+						tasksTable(runtime.state, run.id),
+						"",
+						"## Workers",
+						workersTable(runtime.state, run.id),
+					].join("\n");
+					return textResult(body, { runId: run.id });
+				}
+
+				case "run_create": {
+					const run = createRun(runtime.state, { name: params.name, goal: params.goal });
+					persist();
+					return textResult(`Created run ${run.id} "${run.name}".`, { runId: run.id });
+				}
+
+				case "run_list": {
+					const runs = Object.values(runtime.state.runs).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+					if (runs.length === 0) return textResult("No runs yet.");
+					const active = runtime.state.activeRunId;
+					const body = runs
+						.map((run) => {
+							const tasks = listTasks(runtime.state, run.id);
+							const dispatches = listDispatches(runtime.state, run.id);
+							return `${run.id === active ? "*" : " "} ${shortId(run.id)} ${run.status.padEnd(8)} ${run.name} (${
+								tasks.length
+							} tasks, ${dispatches.length} workers)`;
+						})
+						.join("\n");
+					return textResult(body);
+				}
+
+				case "run_use": {
+					if (!params.runId || !runtime.state.runs[params.runId]) {
+						throw new Error(`Unknown run. Use action=run_list to see runs.`);
+					}
+					runtime.state.activeRunId = params.runId;
+					persist();
+					return textResult(`Active run is now ${params.runId}.`);
+				}
+
+				case "task_create": {
+					if (!params.title) throw new Error("task_create requires `title`.");
+					const run = params.runId ? runtime.state.runs[params.runId] : runOf(runtime.state);
+					if (!run) throw new Error(`Unknown run ${params.runId}.`);
+					const task = createTask(runtime.state, {
+						runId: run.id,
+						title: params.title,
+						description: params.description,
+						agent: params.agent,
+						deps: params.deps,
+					});
+					persist();
+					return textResult(
+						`Created task ${task.id} "${task.title}" (${task.status}). Start it with action=worker_start taskId=${task.id}.`,
+						{ taskId: task.id, runId: run.id },
+					);
+				}
+
+				case "task_list": {
+					return textResult(tasksTable(runtime.state, params.runId));
+				}
+
+				case "task_update": {
+					if (!params.taskId || !params.status) throw new Error("task_update requires taskId and status.");
+					const task = runtime.state.tasks[params.taskId];
+					if (!task) throw new Error(`Unknown task ${params.taskId}.`);
+					const allowed = ["pending", "ready", "running", "done", "failed", "blocked"];
+					if (!allowed.includes(params.status)) throw new Error(`status must be one of ${allowed.join(", ")}.`);
+					task.status = params.status as Task["status"];
+					if (params.description) task.description = params.description;
+					task.updatedAt = nowIso();
+					refreshTaskReadiness(runtime.state);
+					persist();
+					return textResult(`Task ${task.id} is now ${task.status}.`);
+				}
+
+				case "worker_start": {
+					if (!params.spec && !params.taskId) {
+						throw new Error("worker_start requires `spec` (a self-contained task) or `taskId`.");
+					}
+					const task = params.taskId ? runtime.state.tasks[params.taskId] : undefined;
+					const spec =
+						params.spec ??
+						[task?.title, task?.description].filter(Boolean).join("\n\n") ??
+						"";
+					const { dispatch } = await startWorker({
+						ctx,
+						spec: spec || params.title || "",
+						agentName: params.agent ?? task?.agent,
+						taskId: params.taskId,
+						model: params.model,
+						thinking: params.thinking,
+						tools: params.tools,
+					});
+					return textResult(
+						`${dispatchGlyph(dispatch)} Started ${dispatch.agent} worker ${dispatch.id} (pid ${dispatch.pid ?? "?"}) model=${dispatch.model ?? "default"}. End your turn or use orchestra_wait; you will be woken when it settles.`,
+						{ dispatchId: dispatch.id, taskId: dispatch.taskId },
+					);
+				}
+
+				case "worker_list": {
+					return textResult(workersTable(runtime.state, params.runId));
+				}
+
+				case "worker_show": {
+					const dispatch = requireDispatch(params.dispatch);
+					const task = dispatch.taskId ? runtime.state.tasks[dispatch.taskId] : undefined;
+					const entries = readTranscript(logPath(dispatch.id), params.tailLines ?? 15);
+					const body = [
+						`dispatch ${dispatch.id} — ${dispatch.agent} — ${dispatch.status}`,
+						`task: ${task?.title ?? "(free-form spec)"}`,
+						`model: ${dispatch.model ?? "default"}${dispatch.thinking ? ` thinking=${dispatch.thinking}` : ""}`,
+						`pid: ${dispatch.pid ?? "?"} · started ${dispatch.startedAt}${dispatch.endedAt ? ` · ended ${dispatch.endedAt}` : ""}`,
+						`usage: ${dispatch.usage.turns} turns · ${dispatch.usage.toolCalls} tools · ↑${formatTokens(
+							dispatch.usage.input,
+						)} ↓${formatTokens(dispatch.usage.output)} · ${formatCost(dispatch.usage.cost)}`,
+						dispatch.error ? `error: ${dispatch.error}` : "",
+						"",
+						"## Spec",
+						dispatch.spec,
+						"",
+						"## Transcript (tail)",
+						transcriptText(entries) || "(no events yet)",
+					]
+						.filter(Boolean)
+						.join("\n");
+					return textResult(body, { dispatchId: dispatch.id });
+				}
+
+				case "worker_read": {
+					const dispatch = requireDispatch(params.dispatch);
+					const entries = readTranscript(logPath(dispatch.id), params.tailLines ?? 40);
+					const body = [
+						`dispatch ${dispatch.id} — ${dispatch.status}`,
+						transcriptText(entries) || "(no events yet)",
+					].join("\n");
+					return textResult(body, { dispatchId: dispatch.id });
+				}
+
+				case "worker_stop": {
+					const dispatch = requireDispatch(params.dispatch);
+					const worker = runtime.workers.get(dispatch.id);
+					dispatch.status = "stopped";
+					dispatch.endedAt = nowIso();
+					if (worker) {
+						await worker.abort().catch(() => undefined);
+						await worker.stop();
+						runtime.workers.delete(dispatch.id);
+					}
+					if (dispatch.taskId) {
+						const task = runtime.state.tasks[dispatch.taskId];
+						if (task && task.status === "running") {
+							task.status = "pending";
+							task.dispatchId = undefined;
+							task.updatedAt = nowIso();
+						}
+					}
+					refreshTaskReadiness(runtime.state);
+					persist();
+					return textResult(`Stopped worker ${dispatch.id}.`);
+				}
+
+				case "worker_keep_open": {
+					const dispatch = requireDispatch(params.dispatch);
+					dispatch.keepOpen = true;
+					persist();
+					return textResult(`Worker ${dispatch.id} will stay open after it settles.`);
+				}
+
+				case "worker_send": {
+					const dispatch = requireDispatch(params.dispatch);
+					if (!params.spec && !params.description) {
+						throw new Error("worker_send requires `spec` (the message to send).");
+					}
+					return sendToWorker(dispatch, params.spec ?? params.description ?? "", ctx);
+				}
+
+				case "wait": {
+					const targets = resolveWaitTargets(params.dispatch);
+					const outcome = await waitForSettled(targets, params.timeoutMs ?? 120_000, _signal);
+					return textResult(outcome, {});
+				}
+
+				case "answer": {
+					if (!params.questionId || params.answer === undefined) {
+						throw new Error("answer requires questionId and answer.");
+					}
+					const gate = answerGate(params.questionId, params.answer);
+					return textResult(`Answered ${gate.id} for worker ${gate.dispatchId}.`, { gateId: gate.id });
+				}
+
+				case "gate_list": {
+					const gates = Object.values(runtime.state.gates).filter((gate) => gate.status === "pending");
+					if (gates.length === 0) return textResult("No pending questions.");
+					return textResult(gates.map(questionReport).join("\n\n"));
+				}
+
+				case "reset": {
+					await Promise.all(
+						[...runtime.workers.values()].map(async (worker) => {
+							await worker.abort().catch(() => undefined);
+							await worker.stop().catch(() => undefined);
+						}),
+					);
+					runtime.workers.clear();
+					runtime.finalized.clear();
+					const archive = join(runtime.root, `state.${Date.now()}.bak.json`);
+					try {
+						if (existsSync(storePaths(runtime.root).stateFile)) {
+							writeFileSync(archive, readFileSync(storePaths(runtime.root).stateFile));
+						}
+					} catch {
+						// Archiving is best effort.
+					}
+					runtime.state = { version: 1, seq: 0, runs: {}, tasks: {}, dispatches: {}, gates: {} };
+					persist();
+					runtime.watchId = undefined;
+					return textResult(`Reset orchestration state (archived to ${archive}).`);
+				}
+
+				default:
+					throw new Error(`Unknown action ${params.action as string}.`);
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "orchestra_wait",
+		label: "Wait for workers",
+		description:
+			"Block until workers settle (or a timeout fires) instead of polling. Waits for one dispatch id, or for every live worker in the run.",
+		promptSnippet: "Block until worker agents settle instead of polling",
+		promptGuidelines: ["Use orchestra_wait after starting workers, rather than repeatedly calling orchestra worker_list."],
+		parameters: Type.Object({
+			dispatch: Type.Optional(Type.String({ description: "Dispatch id, or omit to wait for all live workers." })),
+			timeoutMs: Type.Optional(Type.Number({ description: "Maximum time to wait (default 120000)." })),
+		}),
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			lastCtx = ctx;
+			ready(ctx.cwd);
+			const targets = resolveWaitTargets(params.dispatch);
+			if (targets.length === 0) return textResult("No live workers to wait for.");
+			const outcome = await waitForSettled(targets, params.timeoutMs ?? 120_000, signal);
+			return textResult(outcome);
+		},
+	});
+
+	pi.registerTool({
+		name: "orchestra_send",
+		label: "Message worker",
+		description:
+			"Send a message to a worker: steer a running worker mid-task, or give a settled worker follow-up work. The worker reports back again when it settles.",
+		promptSnippet: "Message a worker agent (steer or follow-up)",
+		promptGuidelines: ["Use orchestra_send to correct a running worker or to hand a settled worker follow-up work."],
+		parameters: Type.Object({
+			dispatch: Type.String({ description: "Dispatch id." }),
+			message: Type.String({ description: "What to tell the worker." }),
+			mode: Type.Optional(StringEnum(["steer", "followUp"] as const)),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			lastCtx = ctx;
+			ready(ctx.cwd);
+			const dispatch = requireDispatch(params.dispatch);
+			return sendToWorker(dispatch, params.message, ctx, params.mode);
+		},
+	});
+
+	pi.registerTool({
+		name: "orchestra_answer",
+		label: "Answer worker",
+		description: "Answer a question a worker is blocked on. The worker resumes as soon as the answer is written.",
+		promptSnippet: "Answer a blocking question from a worker agent",
+		promptGuidelines: ["Use orchestra_answer with a questionId from orchestra action=gate_list or a question message."],
+		parameters: Type.Object({
+			questionId: Type.String({ description: "Question id (q_xxxxxxxx)." }),
+			answer: Type.String({ description: "The answer, as plain text." }),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			lastCtx = ctx;
+			ready(ctx.cwd);
+			const gate = answerGate(params.questionId, params.answer);
+			return textResult(`Answered ${gate.id} for worker ${shortId(gate.dispatchId)}.`, { gateId: gate.id });
+		},
+	});
+
+	async function sendToWorker(
+		dispatch: Dispatch,
+		message: string,
+		ctx: ExtensionContext,
+		mode?: "steer" | "followUp",
+	) {
+		const worker = runtime.workers.get(dispatch.id);
+		if (!worker || worker.exited) {
+			throw new Error(
+				`Worker ${dispatch.id} has no live process (status ${dispatch.status}). Start a new worker with the previous result as context, or set keepOpen=true in .pi/orchestra.json so settled workers stay reachable.`,
+			);
+		}
+		dispatch.status = worker.settled ? "running" : dispatch.status;
+		runtime.finalized.delete(dispatch.id);
+		if (dispatch.taskId) {
+			const task = runtime.state.tasks[dispatch.taskId];
+			if (task && task.status === "done") {
+				task.status = "running";
+				task.updatedAt = nowIso();
+			}
+		}
+		persist();
+		if (mode === "followUp" || worker.settled) await worker.prompt(message);
+		else await worker.steer(message);
+		return textResult(
+			`${worker.settled ? "Follow-up" : "Steering message"} delivered to ${dispatch.id} (${dispatch.agent}). You will be woken when it settles.`,
+			{ dispatchId: dispatch.id },
+		);
+	}
+
+	function requireDispatch(id?: string): Dispatch {
+		if (!id) throw new Error("This action needs `dispatch` (a dispatch id). Use action=worker_list.");
+		const exact = runtime.state.dispatches[id];
+		if (exact) return exact;
+		const matches = Object.values(runtime.state.dispatches).filter((dispatch) => dispatch.id.endsWith(id));
+		if (matches.length === 1) return matches[0] as Dispatch;
+		if (matches.length > 1) throw new Error(`Ambiguous dispatch suffix "${id}". Use the full id.`);
+		throw new Error(`Unknown dispatch "${id}". Use action=worker_list.`);
+	}
+
+	function resolveWaitTargets(id?: string): string[] {
+		if (id) return [requireDispatch(id).id];
+		return liveDispatches(runtime.state, activeRun(runtime.state)?.id).map((dispatch) => dispatch.id);
+	}
+
+	async function waitForSettled(ids: string[], timeoutMs: number, signal?: AbortSignal): Promise<string> {
+		const pending = ids
+			.map((id) => runtime.workers.get(id))
+			.filter((worker): worker is WorkerProcess => Boolean(worker));
+		if (pending.length === 0) return "No live workers to wait for.";
+
+		let timer: NodeJS.Timeout | undefined;
+		const timeout = new Promise<"timeout">((resolve) => {
+			timer = setTimeout(() => resolve("timeout"), Math.max(1000, timeoutMs));
+			timer.unref?.();
+		});
+		const abort = new Promise<"aborted">((resolve) => {
+			if (!signal) return;
+			if (signal.aborted) resolve("aborted");
+			else signal.addEventListener("abort", () => resolve("aborted"), { once: true });
+		});
+
+		const settled = Promise.all(pending.map((worker) => worker.whenSettled())).then(() => "settled" as const);
+
+		// A worker blocked on a question will never settle. Return early so the coordinator can answer.
+		let questionTimer: NodeJS.Timeout | undefined;
+		const question = new Promise<"question">((resolve) => {
+			questionTimer = setInterval(() => {
+				const blocked = Object.values(runtime.state.gates).some(
+					(gate) => gate.status === "pending" && ids.includes(gate.dispatchId),
+				);
+				if (blocked) resolve("question");
+			}, 400);
+			questionTimer.unref?.();
+		});
+
+		const outcome = await Promise.race([settled, timeout, abort, question]);
+		if (timer) clearTimeout(timer);
+		if (questionTimer) clearInterval(questionTimer);
+
+		if (outcome === "question") {
+			const gates = Object.values(runtime.state.gates).filter(
+				(gate) => gate.status === "pending" && ids.includes(gate.dispatchId),
+			);
+			return [
+				"A worker is blocked and needs an answer before the run can continue:",
+				"",
+				gates.map(questionReport).join("\n\n"),
+				"",
+				"Answer with `orchestra_answer`, then call `orchestra_wait` again.",
+			].join("\n");
+		}
+
+		if (outcome === "timeout") {
+			const still = ids
+				.filter((id) => runtime.workers.get(id) && !runtime.workers.get(id)?.settled)
+				.map((id) => shortId(id));
+			return `Timed out after ${Math.round(timeoutMs / 1000)}s. Still running: ${still.join(", ") || "none"}. Use orchestra action=worker_read to inspect.`;
+		}
+		if (outcome === "aborted") return "Wait cancelled.";
+
+		const lines = ids.map((id) => {
+			const dispatch = runtime.state.dispatches[id];
+			if (!dispatch) return `${id}: unknown`;
+			const task = dispatch.taskId ? runtime.state.tasks[dispatch.taskId] : undefined;
+			const summary = (dispatch.summary ?? "").trim();
+			const short = summary.length > 1200 ? `${summary.slice(0, 1200)}\n…[truncated]` : summary;
+			return `${dispatchGlyph(dispatch)} ${dispatch.id} ${dispatch.status} — ${task?.title ?? dispatch.agent}\n${short}`;
+		});
+		return lines.join("\n\n");
+	}
+
+	// -- command ------------------------------------------------------------
+
+	pi.registerCommand("orchestra", {
+		description: "Show or manage pi-orchestra runs, tasks and workers",
+		handler: async (args, ctx) => {
+			lastCtx = ctx;
+			ready(ctx.cwd);
+			const [sub, ...rest] = args.trim().split(/\s+/).filter(Boolean);
+			const arg = rest.join(" ");
+
+			switch (sub) {
+				case undefined:
+				case "status": {
+					const run = activeRun(runtime.state);
+					const body = run
+						? [
+								runSummary(runtime.state, run),
+								"",
+								tasksTable(runtime.state, run.id),
+								"",
+								workersTable(runtime.state, run.id),
+							].join("\n")
+						: "No run yet. Ask the model to start one, or use /orchestra workers after a dispatch.";
+					notify(ctx, body);
+					return;
+				}
+				case "tasks":
+					notify(ctx, tasksTable(runtime.state));
+					return;
+				case "workers":
+					notify(ctx, workersTable(runtime.state));
+					return;
+				case "read": {
+					const dispatch = requireDispatch(arg.trim());
+					const entries = readTranscript(logPath(dispatch.id), 40);
+					notify(ctx, `${dispatch.id} — ${dispatch.status}\n${transcriptText(entries) || "(no events yet)"}`);
+					return;
+				}
+				case "watch": {
+					const dispatch = requireDispatch(arg.trim());
+					runtime.watchId = dispatch.id;
+					runtime.uiDirty = true;
+					refreshUI(ctx);
+					notify(ctx, `Watching ${dispatch.id}. Use /orchestra unwatch to stop.`, "info");
+					return;
+				}
+				case "unwatch":
+					runtime.watchId = undefined;
+					runtime.uiDirty = true;
+					refreshUI(ctx);
+					notify(ctx, "Stopped watching.", "info");
+					return;
+				case "stop": {
+					const dispatch = requireDispatch(arg.trim());
+					const worker = runtime.workers.get(dispatch.id);
+					if (worker) {
+						await worker.abort().catch(() => undefined);
+						await worker.stop();
+						runtime.workers.delete(dispatch.id);
+					}
+					dispatch.status = "stopped";
+					dispatch.endedAt = nowIso();
+					persist();
+					notify(ctx, `Stopped ${dispatch.id}.`, "info");
+					return;
+				}
+				case "questions": {
+					const gates = Object.values(runtime.state.gates).filter((gate) => gate.status === "pending");
+					notify(ctx, gates.length > 0 ? gates.map(questionReport).join("\n\n") : "No pending questions.");
+					return;
+				}
+				case "config": {
+					const { sources } = loadConfig(ctx.cwd);
+					notify(
+						ctx,
+						[
+							`state: ${runtime.root}`,
+							`config: ${sources.length > 0 ? sources.join(", ") : "(defaults only)"}`,
+							"",
+							JSON.stringify(runtime.config, null, 2),
+						].join("\n"),
+					);
+					return;
+				}
+				default:
+					notify(
+						ctx,
+						"Usage: /orchestra [status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|questions|config]",
+						"error",
+					);
+			}
+		},
+	});
+
+	// -- rendering ----------------------------------------------------------
+
+	pi.registerMessageRenderer("orchestra", (message, options, theme) => {
+		const details = (message.details ?? {}) as { status?: string };
+		const color = details.status === "settled" ? "success" : details.status === "failed" || details.status === "timeout" ? "error" : "dim";
+		const content = typeof message.content === "string" ? message.content : "";
+		return new Text(theme.fg(color, content), options.outputPad, 0);
+	});
+
+	pi.registerMessageRenderer("orchestra-question", (message, options, theme) => {
+		const content = typeof message.content === "string" ? message.content : "";
+		return new Text(theme.fg("warning", content), options.outputPad, 0);
+	});
+
+	// -- lifecycle ----------------------------------------------------------
+
+	pi.on("session_start", async (_event, ctx) => {
+		lastCtx = ctx;
+		ready(ctx.cwd);
+		refreshUI(ctx);
+	});
+
+	pi.on("session_shutdown", async () => {
+		stopTimers();
+		await Promise.all(
+			[...runtime.workers.values()].map(async (worker) => {
+				await worker.abort().catch(() => undefined);
+				await worker.stop().catch(() => undefined);
+			}),
+		);
+		runtime.workers.clear();
+	});
+
+	pi.on("before_agent_start", async (event) => {
+		const run = activeRun(runtime.state);
+		if (!run) return;
+		const live = liveDispatches(runtime.state, run.id);
+		if (live.length === 0) return;
+		try {
+			event.systemPromptOptions.sections.orchestra = [
+				`run ${run.id} "${run.name}" has ${live.length} live worker(s):`,
+				...live.map(
+					(dispatch) =>
+						`- ${dispatch.id} (${dispatch.agent}) ${dispatch.status}${dispatch.lastToolCall ? ` in ${dispatch.lastToolCall}` : ""}`,
+				),
+				"Use orchestra action=worker_list / worker_read and orchestra_wait. Do not poll with sleep loops.",
+			].join("\n");
+		} catch {
+			// sections are best effort across pi versions
+		}
+	});
+}
