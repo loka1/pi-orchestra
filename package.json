@@ -51,5 +51,8 @@
   "scripts": {
     "smoke": "node scripts/smoke.mjs",
     "release": "npm pack"
+  },
+  "engines": {
+    "node": ">=22.18"
   }
 }
