@@ -5,3 +5,6 @@ node_modules/
 # Local orchestration state / run artifacts
 .pi/orchestra/
 orchestra-state/
+
+# npm pack output
+*.tgz

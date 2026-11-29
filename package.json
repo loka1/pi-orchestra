@@ -49,6 +49,7 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "scripts": {
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "release": "npm pack"
   }
 }
