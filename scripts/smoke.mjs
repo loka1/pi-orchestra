@@ -9,7 +9,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -142,15 +142,36 @@ await test("formatting helpers produce stable output", () => {
 
 await test("config merges defaults, global and project files", () => {
 	const dir = mkdtempSync(join(tmpdir(), "orchestra-config-"));
-	const projectConfig = join(dir, ".pi");
-	writeFileSync(join(dir, "placeholder"), "");
-	ensureStore(root);
-	// Project override only (global file is the user's real one, left untouched).
-	const config = loadConfig(dir).config;
-	assert.deepEqual(config, DEFAULT_CONFIG);
-	assert.equal(resolveStateDir(dir, config), join(dir, ".pi", "orchestra"));
+	mkdirSync(join(dir, ".pi"), { recursive: true });
+
+	// Project file only: defaults plus the override.
+	writeFileSync(join(dir, ".pi", "orchestra.json"), JSON.stringify({ maxConcurrency: 2 }));
+	const projectOnly = loadConfig(dir);
+	assert.equal(projectOnly.config.maxConcurrency, 2);
+	assert.equal(projectOnly.config.timeoutMs, DEFAULT_CONFIG.timeoutMs);
+	assert.ok(projectOnly.sources.some((source) => source.endsWith(join(".pi", "orchestra.json"))));
+
+	// A temp HOME so the test never depends on the developer's own global config.
+	const home = mkdtempSync(join(tmpdir(), "orchestra-home-"));
+	mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+	writeFileSync(
+		join(home, ".pi", "agent", "orchestra.json"),
+		JSON.stringify({ maxConcurrency: 9, defaultAgent: "global-agent" }),
+	);
+	const previousHome = process.env.HOME;
+	process.env.HOME = home;
+	try {
+		const merged = loadConfig(dir);
+		assert.equal(merged.config.maxConcurrency, 2, "project wins over global");
+		assert.equal(merged.config.defaultAgent, "global-agent", "global fills what project omits");
+		assert.equal(merged.sources.length, 2);
+	} finally {
+		process.env.HOME = previousHome;
+	}
+
+	assert.equal(resolveStateDir(dir, projectOnly.config), join(dir, ".pi", "orchestra"));
 	rmSync(dir, { recursive: true, force: true });
-	assert.ok(projectConfig.includes(".pi"));
+	rmSync(home, { recursive: true, force: true });
 });
 
 await test("worker invocation resolves to a runnable command", () => {

@@ -21,7 +21,7 @@ file is ignored as a whole, so a typo never stops pi from starting.
   "workerIsolation": true,
   "sessionMode": "no-session",
   "agents": {
-    "reviewer": { "model": "anthropic/claude-sonnet-4-5", "thinking": "high", "tools": ["read", "grep", "ls"] }
+    "reviewer": { "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": ["read", "grep", "ls"] }
   }
 }
 ```
@@ -64,6 +64,12 @@ Resolution order for a worker's model:
 4. the coordinator's current model, when `inheritModel` is true
 
 `thinking` resolves the same way through `--thinking`.
+
+Use the same model string pi stores in `defaultModel` (for example
+`deepseek/deepseek-v4.1-flash`). With `workerIsolation: true` the worker does not load
+provider extensions, so a bare model id resolves to the first configured provider that
+offers it. A fully qualified `provider/id` is only needed when several loaded providers
+share an id — and in that case it is the *coordinator* that needs the qualified form.
 
 ## Isolation trade-off
 

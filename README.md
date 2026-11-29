@@ -119,7 +119,7 @@ Merged from JSON files (project wins over global):
   "workerIsolation": true,
   "sessionMode": "no-session",
   "agents": {
-    "reviewer": { "model": "anthropic/claude-sonnet-4-5", "thinking": "high", "tools": ["read", "grep", "ls"] }
+    "reviewer": { "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": ["read", "grep", "ls"] }
   }
 }
 ```
@@ -138,6 +138,11 @@ Merged from JSON files (project wins over global):
 | `stateDir` | `.pi/orchestra` | Where state, logs and prompts live. |
 | `agents` | `{}` | Per-agent overrides of model/thinking/tools. |
 
+Model ids use pi's own `defaultModel` form (`deepseek/deepseek-v4.1-flash`). Under
+`workerIsolation` prefer the bare id over `provider/id`: isolated workers do not load
+provider extensions, so an id that several providers expose is ambiguous only when those
+extra providers are loaded.
+
 ## Agents
 
 Workers use the same agent definitions as pi's bundled subagent example — markdown with YAML frontmatter:
@@ -146,8 +151,8 @@ Workers use the same agent definitions as pi's bundled subagent example — mark
 ---
 name: reviewer
 description: Read-only code review
-tools: read, grep, find, ls
-model: anthropic/claude-sonnet-4-5
+tools: read, grep, find, ls, bash
+model: deepseek/deepseek-v4.1-flash
 thinking: high
 ---
 You review code and report findings ordered by severity. You do not edit files.

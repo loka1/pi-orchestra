@@ -44,7 +44,7 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
   "timeoutMs": 900000,
   "keepOpen": true,
   "notifyOnSettle": true,
-  "agents": { "reviewer": { "model": "anthropic/claude-sonnet-4-5", "tools": "read,grep,ls" } }
+  "agents": { "reviewer": { "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": "read,grep,ls,bash" } }
 }
 ```
 

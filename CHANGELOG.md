@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-29
+
+### Changed
+
+- **Docs and examples now configure the reviewer agent with
+  `deepseek/deepseek-v4.1-flash` at `thinking: high`** (provider `commandcode`),
+  read-only tools (`read`, `grep`, `find`, `ls`, `bash`), in line with the
+  recommended review setup.
+- Documented that model ids should use pi's `defaultModel` form, and that under
+  `workerIsolation` the bare id is the right choice because workers do not load
+  provider extensions.
+
+### Fixed
+
+- The release workflow no longer references `secrets` in a step `if`, which made
+  GitHub reject the workflow file before running any job.
+
 ## [0.1.0] - 2026-11-29
 
 ### Added

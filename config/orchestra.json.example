@@ -8,12 +8,12 @@
   "sessionMode": "no-session",
   "agents": {
     "reviewer": {
-      "model": "anthropic/claude-sonnet-4-5",
+      "model": "deepseek/deepseek-v4.1-flash",
       "thinking": "high",
       "tools": ["read", "grep", "find", "ls", "bash"]
     },
     "scout": {
-      "model": "anthropic/claude-haiku-4-5",
+      "model": "deepseek/deepseek-v4.1-flash",
       "tools": ["read", "grep", "find", "ls"]
     }
   }
