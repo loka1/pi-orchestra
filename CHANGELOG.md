@@ -22,7 +22,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `extensions/lib/chat.ts` maps the worker event stream into conversation blocks
   (brief, assistant, thinking, tool, result, error), folding the dispatch
   preamble down to its task.
-
 - **`/orchestra` argument completion.** Tab after `/orchestra` completes the
   subcommand (with a one-line description), and a second tab completes live
   dispatch, task, run and template ids where a command takes one.
@@ -36,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The coordinator is told to **end its turn** after `worker_start` instead of
   blocking in `orchestra_wait`: it is woken on settle or question, so the user can
   keep working in the same session. `wait` stays for "nothing else can proceed".
+- `j` joins the highlighted worker in the browser; `k`/`j` no longer move the
+  cursor (arrows, page keys, `Home`/`End` and `g`/`G` do).
 
 ### Fixed
 
@@ -45,11 +46,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`\x1b[5;2~`, `\x1b[6;5~`) did nothing. Both the list and the detail pane now
   accept `PgUp`/`PgDn` in every common encoding, `Home`/`End`, `g`/`G` and
   `ctrl+d`/`ctrl+u`.
-
-### Changed
-
-- `j` joins the highlighted worker in the browser; `k`/`j` no longer move the
-  cursor (arrows, page keys, `Home`/`End` and `g`/`G` do).
 
 ## [0.4.0] - 2026-11-30
 
