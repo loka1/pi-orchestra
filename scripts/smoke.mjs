@@ -9,6 +9,7 @@
  */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -60,6 +61,7 @@ import {
 	resolveExtensions,
 	resolveModelChoice,
 } from "../extensions/lib/providers.ts";
+import { diffReport, gitDiff, gitHead, isCommit } from "../extensions/lib/git.ts";
 import { metricsJsonl, metricsTable, regressionLine, runMetrics, sparkline } from "../extensions/lib/metrics.ts";
 import { getPiInvocation } from "../extensions/lib/worker.ts";
 import { DEFAULT_CONFIG, loadConfig, resolveStateDir } from "../extensions/lib/config.ts";
@@ -581,6 +583,45 @@ await test("templates parse into a run and ordered tasks", () => {
 	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
 	assert.equal(findTemplate(cwd, "missing"), undefined);
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("git diff shows what a worker changed since its base commit", () => {
+	const dir = mkdtempSync(join(tmpdir(), "orchestra-git-"));
+	const run = (args) =>
+		execFileSync("git", args, { cwd: dir, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" });
+	try {
+		assert.equal(gitHead(dir), undefined, "not a repository yet");
+		assert.equal(gitDiff(dir, "nope"), undefined);
+
+		run(["init", "-q"]);
+		run(["config", "user.email", "test@example.com"]);
+		run(["config", "user.name", "test"]);
+		writeFileSync(join(dir, "a.txt"), "one\n");
+		run(["add", "."]);
+		run(["commit", "-qm", "base"]);
+		const base = gitHead(dir);
+		assert.ok(base && isCommit(dir, base));
+
+		writeFileSync(join(dir, "a.txt"), "one\ntwo\n");
+		writeFileSync(join(dir, "b.txt"), "new file\n");
+		const summary = gitDiff(dir, base);
+		assert.ok(summary);
+		assert.deepEqual(summary.files.sort(), ["a.txt", "b.txt"]);
+		assert.match(summary.diff, /\+two/);
+		assert.match(summary.stat, /1 file changed/, "tracked changes only in the stat");
+		assert.deepEqual(summary.untracked, ["b.txt"]);
+		const report = diffReport(summary, "dispatch x");
+		assert.match(report, /dispatch x/);
+		assert.match(report, /base [0-9a-f]{12} → working tree/);
+		assert.match(report, /\+two/);
+		assert.match(report, /untracked: b\.txt/);
+
+		const clipped = gitDiff(dir, base, { maxLines: 1 });
+		assert.ok(clipped?.clipNote, "clipping is reported");
+		assert.match(diffReport(undefined, "dispatch y"), /no diff available/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 await test("a run is compared with the previous run of the same template", () => {

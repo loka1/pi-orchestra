@@ -233,6 +233,7 @@ export function createDispatch(
 		sessionId?: string;
 		resumedFrom?: string;
 		retryOf?: string;
+		baseCommit?: string;
 		keepOpen: boolean;
 	},
 ): Dispatch {
@@ -251,6 +252,7 @@ export function createDispatch(
 		sessionId: input.sessionId,
 		resumedFrom: input.resumedFrom,
 		retryOf: input.retryOf,
+		baseCommit: input.baseCommit,
 		lastEventAt: nowIso(),
 		thinking: input.thinking,
 		tools: input.tools,

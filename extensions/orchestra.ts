@@ -32,7 +32,8 @@ import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, act
 	setTaskDeps, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
 import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
-import { metricsJsonl, metricsTable, runMetrics } from "./lib/metrics.ts";
+import { metricsJsonl, metricsTable, regressionLine, runMetrics } from "./lib/metrics.ts";
+import { diffReport, gitDiff, gitHead } from "./lib/git.ts";
 import {
 	browseItems,
 	dispatchGlyph,
@@ -93,6 +94,7 @@ const COORDINATOR_ACTIONS = [
 	"metrics",
 	"export",
 	"prune",
+	"diff",
 	"reset",
 ] as const;
 
@@ -834,6 +836,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			sessionId,
 			resumedFrom: input.resumeFrom?.id,
 			retryOf: input.retryOf?.id,
+			// A retry continues the same work, so keep the original base commit.
+			baseCommit: input.retryOf?.baseCommit ?? gitHead(cwd),
 			keepOpen: runtime.config.keepOpen,
 		});
 
@@ -1505,6 +1509,16 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					});
 				}
 
+				case "diff": {
+					const dispatch = requireDispatch(params.dispatch);
+					const base = dispatch.baseCommit;
+					const summary = gitDiff(ctx.cwd, base, { maxLines: params.tailLines ?? 600 });
+					return textResult(
+						diffReport(summary, `dispatch ${dispatch.id} (${dispatch.agent}, ${dispatch.status})`),
+						{ dispatchId: dispatch.id, baseCommit: base, files: summary?.files ?? [] },
+					);
+				}
+
 				case "prune": {
 					const result = pruneStore(runtime.root, runtime.state, {
 						days: params.days,
@@ -1820,6 +1834,12 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			);
 			if (dispatch.error) lines.push(`error: ${dispatch.error}`);
 			if (dispatch.summary) lines.push("", "## Report", dispatch.summary);
+			if (dispatch.baseCommit) {
+				const summary = gitDiff(runtime.cwd, dispatch.baseCommit, { maxLines: 0 });
+				if (summary && summary.files.length > 0) {
+					lines.push("", "## Changes (press D in the list for the diff)", summary.stat);
+				}
+			}
 			const entries = readTranscript(logPath(dispatch.id), transcriptLimit);
 			lines.push(
 				"",
@@ -1842,11 +1862,12 @@ function registerCoordinator(pi: ExtensionAPI): void {
 	async function showDetail(
 		ctx: ExtensionContext,
 		item: Parameters<typeof detailLines>[0],
-		options: { transcriptLimit?: number } = {},
+		options: { transcriptLimit?: number; lines?: () => string[]; title?: string } = {},
 	): Promise<void> {
 		const transcriptLimit = options.transcriptLimit ?? 60;
+		const body = options.lines ?? (() => detailLines(item, transcriptLimit));
 		if (ctx.mode !== "tui") {
-			notify(ctx, detailLines(item, transcriptLimit).join("\n"));
+			notify(ctx, body().join("\n"));
 			return;
 		}
 		await ctx.ui.custom<void>((tui, theme, keybindings, done) =>
@@ -1856,8 +1877,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				keybindings as never,
 				() => done(undefined),
 				{
-					title: detailTitle(item as never),
-					lines: () => detailLines(item, transcriptLimit),
+					title: options.title ?? detailTitle(item as never),
+					lines: body,
 					// The full-log pager opens at the tail and follows; a normal detail starts at the top.
 					follow: transcriptLimit > 200,
 					onMount: (repaint) => {
@@ -1916,6 +1937,20 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			if (result.kind === "log") {
 				session.selectedId = result.item.id;
 				await showDetail(ctx, result.item, { transcriptLimit: 5000 });
+				continue;
+			}
+			if (result.kind === "diff") {
+				session.selectedId = result.item.id;
+				const dispatch = dispatchFor(result.item);
+				if (!dispatch) {
+					notify(ctx, "That item has no worker yet, so there are no changes to show.", "warning");
+					continue;
+				}
+				const summary = gitDiff(ctx.cwd, dispatch.baseCommit, { maxLines: 2000 });
+				await showDetail(ctx, result.item, {
+					title: `diff — ${shortId(dispatch.id)} ${dispatch.agent}`,
+					lines: () => diffReport(summary, `dispatch ${dispatch.id} (${dispatch.agent})`).split("\n"),
+				});
 				continue;
 			}
 
@@ -2271,6 +2306,16 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					);
 					return;
 				}
+				case "diff": {
+					const dispatch = requireDispatch(params.dispatch);
+					const base = dispatch.baseCommit;
+					const summary = gitDiff(ctx.cwd, base, { maxLines: params.tailLines ?? 600 });
+					return textResult(
+						diffReport(summary, `dispatch ${dispatch.id} (${dispatch.agent}, ${dispatch.status})`),
+						{ dispatchId: dispatch.id, baseCommit: base, files: summary?.files ?? [] },
+					);
+				}
+
 				case "prune": {
 					const dryRun = /--dry-run|dry/.test(arg);
 					const days = Number(arg.replace(/--\S+/g, "").trim() || 30);

@@ -90,6 +90,8 @@ export interface Dispatch {
 	resumedFrom?: string;
 	/** Dispatch this one repairs (fresh context, with the failure prepended). */
 	retryOf?: string;
+	/** git HEAD when the worker started, so its changes can be reviewed. */
+	baseCommit?: string;
 	/** Why the coordinator stopped it, as opposed to the worker finishing. */
 	stopReason?: "budget" | "stall" | "user" | "timeout";
 	/** Human-readable explanation of the stop/budget event. */
