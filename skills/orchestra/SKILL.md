@@ -47,7 +47,8 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
   "notifyOnSettle": true,
   "widgetMaxLines": 8,
   "widgetShowSettled": false,
-  "agents": { "reviewer": { "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": "read,grep,ls,bash" } }
+  "providerExtensions": [],
+  "agents": { "reviewer": { "provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": "read,grep,ls,bash" } }
 }
 ```
 

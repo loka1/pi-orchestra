@@ -40,7 +40,8 @@ starting → running → (question ↔ running)* → settled
 name: reviewer
 description: Read-only code review
 tools: read, grep, find, ls
-model: anthropic/claude-sonnet-4-5
+model: claude-sonnet-4-5
+provider: anthropic
 thinking: high
 ---
 You review code and report findings ordered by severity. You do not edit files.
@@ -49,7 +50,7 @@ You review code and report findings ordered by severity. You do not edit files.
 - `~/.pi/agent/agents/*.md` — user agents
 - `.pi/agents/*.md` — project agents (override user agents with the same name)
 
-`name` defaults to the file name. `description`, `tools`, `model` and `thinking`
+`name` defaults to the file name. `description`, `tools`, `model`, `provider` and `thinking`
 are optional.
 
 ## Writing a task spec

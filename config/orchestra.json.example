@@ -7,14 +7,17 @@
   "notifyOnSettle": true,
   "widgetMaxLines": 8,
   "widgetShowSettled": false,
+  "providerExtensions": [],
   "sessionMode": "no-session",
   "agents": {
     "reviewer": {
+      "provider": "commandcode",
       "model": "deepseek/deepseek-v4.1-flash",
       "thinking": "high",
       "tools": ["read", "grep", "find", "ls", "bash"]
     },
     "scout": {
+      "provider": "commandcode",
       "model": "deepseek/deepseek-v4.1-flash",
       "tools": ["read", "grep", "find", "ls"]
     }

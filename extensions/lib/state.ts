@@ -142,6 +142,8 @@ export function createDispatch(
 		agent: string;
 		spec: string;
 		model?: string;
+		provider?: string;
+		modelNote?: string;
 		thinking?: string;
 		tools?: string[];
 		keepOpen: boolean;
@@ -155,6 +157,8 @@ export function createDispatch(
 		spec: input.spec,
 		status: "starting",
 		model: input.model,
+		provider: input.provider,
+		modelNote: input.modelNote,
 		thinking: input.thinking,
 		tools: input.tools,
 		keepOpen: input.keepOpen,

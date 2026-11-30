@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-30
+
+### Fixed
+
+- **Workers no longer change model behind your back.** With `workerIsolation`, a
+  provider contributed by an extension package (e.g. `commandcode`) was not
+  registered in the worker, and the bare `--model deepseek/deepseek-v4.1-flash`
+  was read as `provider/id`, silently running `(deepseek) deepseek-v4-pro`.
+
+### Changed
+
+- Workers are started with an explicit `--provider <name> --model <id>` pair,
+  resolved from `worker_start` params → agent frontmatter/`agents` override →
+  the coordinator's model. The provider is looked up in the coordinator's
+  catalogue, preferring its own provider when an id exists on several.
+- Isolated workers load the extension that registers their provider, found
+  among the packages already installed in pi (`settings.json` → `packages`).
+  Nothing new to install; `providerExtensions` covers what discovery cannot see.
+- Before spawning, the worker's own model list is probed
+  (`pi … --list-models <provider>/<id>`, one spawn per model, cached). When the
+  model is missing the worker falls back to the **coordinator's** model and
+  records `modelNote` instead of running a fuzzy match.
+- `worker_start` accepts `provider`; agent frontmatter accepts `provider`;
+  `agents.<name>` overrides accept `provider`. The start banner, `worker_show`,
+  transcripts, reports and the browser print `(provider) model`.
+
 ## [0.2.0] - 2026-11-30
 
 ### Added

@@ -53,6 +53,10 @@ export interface Dispatch {
 	status: DispatchStatus;
 	pid?: number;
 	model?: string;
+	/** Provider that serves `model` in the worker; needed when the id is ambiguous. */
+	provider?: string;
+	/** Set when the requested model was not available and the coordinator's model was used. */
+	modelNote?: string;
 	thinking?: string;
 	tools?: string[];
 	keepOpen: boolean;
