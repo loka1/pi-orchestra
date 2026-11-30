@@ -641,16 +641,19 @@ await test("long jobs can disable or idle-extend the wall-clock limit", () => {
 	const dir = mkdtempSync(join(tmpdir(), "orch-cfg-"));
 	// .pi/orchestra.json is project-scoped; the directory has to exist first
 	mkdirSync(join(dir, ".pi"), { recursive: true });
-	writeFileSync(join(dir, ".pi", "orchestra.json"), JSON.stringify({ timeoutMs: 0, timeoutMode: "idle", stallMs: 1800000, stallAction: "abort" }));
+	const project = join(dir, ".pi", "orchestra.json");
+
+	// With no project file, we see whatever the machine's global config says.
+	const inherited = loadConfig(dir).config.timeoutMode;
+
+	writeFileSync(project, JSON.stringify({ timeoutMs: 0, timeoutMode: "idle", stallMs: 1800000, stallAction: "abort" }));
 	const { config } = loadConfig(dir);
 	assert.equal(config.timeoutMs, 0, "an explicit 0 disables the limit");
 	assert.equal(config.timeoutMode, "idle");
 	assert.equal(config.stallMs, 1800000);
 	assert.equal(config.stallAction, "abort");
 
-	// Whatever the machine's global config says, an omitted key keeps the inherited value.
-	const inherited = loadConfig(dir).config.timeoutMode;
-	const project = join(dir, ".pi", "orchestra.json");
+	// An omitted key inherits instead of resetting, whatever the machine says.
 	writeFileSync(project, JSON.stringify({ timeoutMs: 3600000 }));
 	assert.equal(loadConfig(dir).config.timeoutMs, 3600000);
 	assert.equal(loadConfig(dir).config.timeoutMode, inherited, "omitted keys inherit instead of resetting");
