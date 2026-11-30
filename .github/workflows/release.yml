@@ -87,4 +87,21 @@ jobs:
             echo "@loka1/pi-orchestra@${version} is already on npm - skipping publish."
             exit 0
           fi
-          npm publish --access public
+          set +e
+          output="$(npm publish --access public 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          if [ $status -eq 0 ]; then
+            exit 0
+          fi
+          if printf '%s' "$output" | grep -q "Two-factor authentication or granular access token with bypass 2fa"; then
+            echo "::warning::NPM_TOKEN cannot publish (2FA required). The GitHub Release still has the tarball; store a granular token with 'Bypass 2FA' to enable npm publishing."
+            {
+              echo "### npm publish skipped"
+              echo ""
+              echo "\`NPM_TOKEN\` needs a granular token with **Bypass two-factor authentication**. The release tarball is attached to this release."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          exit $status
