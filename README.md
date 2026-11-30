@@ -3,8 +3,11 @@
 [![loka1 pi packages](https://img.shields.io/badge/loka1-pi%20packages-6e40c9)](https://github.com/loka1?tab=repositories&q=pi-&type=source)
 [![npm](https://img.shields.io/badge/npm-%40loka1%2Fpi--orchestra-cb3837)](https://www.npmjs.com/package/@loka1/pi-orchestra)
 [![release](https://img.shields.io/github/v/release/loka1/pi-orchestra?label=release)](https://github.com/loka1/pi-orchestra/releases)
+[![docs](https://img.shields.io/badge/docs-loka1.github.io%2Fpi--orchestra-6e40c9)](https://loka1.github.io/pi-orchestra/)
 
 A [pi](https://github.com/earendil-works/pi-mono) extension that **lets one pi session orchestrate other pi sessions** — runs, tasks, worker dispatches, wake-ups, questions and gates — with **no external runtime, no daemon and no socket**. Every worker is a real `pi` process with its own context window, tools and model.
+
+**Docs:** [docs site](https://loka1.github.io/pi-orchestra/) · [wiki](https://github.com/loka1/pi-orchestra/wiki) · every section below links to its full page.
 
 <img src="assets/preview.png" alt="pi-orchestra: the worker widget above the editor and the /orchestra browse list" width="100%">
 
@@ -55,6 +58,8 @@ pi -e git:github.com/loka1/pi-orchestra
 
 Reload an open session with `/reload` after installing.
 
+→ [Installation](https://loka1.github.io/pi-orchestra/Installation.html): install and upgrade.
+
 ## Quick start
 
 Give pi one instruction:
@@ -77,6 +82,8 @@ orchestra_wait timeoutMs=300000
 cat .pi/orchestra/logs/<dispatch id>.jsonl      # or: /orchestra watch <id>
 ```
 
+→ [Commands](https://loka1.github.io/pi-orchestra/Commands.html): every command.
+
 ## Concepts
 
 | Concept | What it is |
@@ -86,15 +93,7 @@ cat .pi/orchestra/logs/<dispatch id>.jsonl      # or: /orchestra watch <id>
 | **Dispatch** | One worker process working on a task (or on a free-form spec). |
 | **Gate** | A question a worker is blocked on, answered with `orchestra_answer`. |
 
-## Tools
-
-| Tool | Purpose |
-|---|---|
-| `orchestra` | Control plane: `status`, `run_create`, `run_list`, `run_use`, `task_create`, `task_list`, `task_update`, `worker_start`, `worker_resume`, `worker_list`, `worker_show`, `worker_read`, `worker_stop`, `worker_keep_open`, `worker_send`, `wait`, `answer`, `gate_list`, `search`, `chat`, `diff`, `metrics`, `report`, `export`, `budget`, `prune`, `archive`, `templates`, `reset`. |
-| `orchestra_wait` | Block until one dispatch (or every live worker) settles, a question arrives, or the timeout fires. |
-| `orchestra_send` | Steer a running worker, or give a settled worker follow-up work. |
-| `orchestra_answer` | Answer a blocking question (`questionId` comes from a question message or `gate_list`). |
-| `orchestra_ask` | *Worker side only.* Ask the coordinator a question and block until it answers. |
+→ [Workers](https://loka1.github.io/pi-orchestra/Workers.html): worker lifecycle.
 
 ## Commands
 
@@ -133,6 +132,20 @@ Tab completes after `/orchestra`: the subcommand first, then the live argument
 /orchestra config              state dir, config sources, effective config
 /orchestra back                leave a joined chat (inside the composer: /back, /exit)
 ```
+
+→ [Commands](https://loka1.github.io/pi-orchestra/Commands.html): complete command and action reference.
+
+## Tools
+
+| Tool | Purpose |
+|---|---|
+| `orchestra` | Control plane: `status`, `run_create`, `run_list`, `run_use`, `task_create`, `task_list`, `task_update`, `worker_start`, `worker_resume`, `worker_list`, `worker_show`, `worker_read`, `worker_stop`, `worker_keep_open`, `worker_send`, `wait`, `answer`, `gate_list`, `search`, `chat`, `diff`, `metrics`, `report`, `export`, `budget`, `prune`, `archive`, `templates`, `reset`. |
+| `orchestra_wait` | Block until one dispatch (or every live worker) settles, a question arrives, or the timeout fires. |
+| `orchestra_send` | Steer a running worker, or give a settled worker follow-up work. |
+| `orchestra_answer` | Answer a blocking question (`questionId` comes from a question message or `gate_list`). |
+| `orchestra_ask` | *Worker side only.* Ask the coordinator a question and block until it answers. |
+
+→ [Commands](https://loka1.github.io/pi-orchestra/Commands.html): complete command and action reference.
 
 ## Browsing
 
@@ -176,6 +189,43 @@ task whose worker settled never shows a failure glyph, and a timeout keeps its
 The always-on widget is deliberately small: it renders the top
 `widgetMaxLines` rows plus `+N more · /orchestra browse`, and collapses settled
 tasks into a counter unless `widgetShowSettled` is on.
+
+→ [Browsing](https://loka1.github.io/pi-orchestra/Browsing.html): keys, detail view, bulk actions.
+
+## Joining a worker
+
+`/orchestra join <dispatch>` (or `j` in the browser) replaces the screen with
+that worker's conversation:
+
+```text
+⤷ joined 9c4e7a10bd · worker · running
+● running 3m · 4 turns · 12 tools · $0.07 of $2.00
+commandcode/deepseek-v4.1-flash · live
+
+▶ you
+  Port the JSONL backend, keep the header format.
+◆ worker
+  Reading the store first, then the header codec.
+  → read src/store.ts
+      export interface Store { … }
+  → bash npm test -- jsonl
+      42 passing
+────────────────────────────────────────────────────────────
+message this worker — /help for commands
+enter send · ctrl+e editor · ctrl+t think · ctrl+o tools · ctrl+g main · esc orchestra
+```
+
+Typing sends to that worker, not to the coordinator: a running worker gets a
+steer (delivered after its current tool call), a settled one with `keepOpen`
+gets a follow-up turn in its own context. Composer commands: `/stop`, `/retry`,
+`/resume`, `/diff`, `/open` and `/back` (return to the list), `/exit` (your own
+session), `/help`; `ctrl+e` opens the full editor for a long message.
+
+`esc` clears a draft, then goes back to the browser; `ctrl+g` returns to your own
+session. Joining is a view: it changes nothing about the worker, its task or the
+run, and the budget and stall watchdog keep running.
+
+→ [Browsing](https://loka1.github.io/pi-orchestra/Browsing.html): joining, keys, leaving.
 
 ## Working while workers run
 
@@ -243,38 +293,7 @@ The settings that matter when nobody is watching, in `~/.pi/agent/orchestra.json
 - `retries: 1` repairs a failure automatically before you wake up; the retry
   prompt carries the old error.
 
-## Joining a worker
-
-`/orchestra join <dispatch>` (or `j` in the browser) replaces the screen with
-that worker's conversation:
-
-```text
-⤷ joined 9c4e7a10bd · worker · running
-● running 3m · 4 turns · 12 tools · $0.07 of $2.00
-commandcode/deepseek-v4.1-flash · live
-
-▶ you
-  Port the JSONL backend, keep the header format.
-◆ worker
-  Reading the store first, then the header codec.
-  → read src/store.ts
-      export interface Store { … }
-  → bash npm test -- jsonl
-      42 passing
-────────────────────────────────────────────────────────────
-message this worker — /help for commands
-enter send · ctrl+e editor · ctrl+t think · ctrl+o tools · ctrl+g main · esc orchestra
-```
-
-Typing sends to that worker, not to the coordinator: a running worker gets a
-steer (delivered after its current tool call), a settled one with `keepOpen`
-gets a follow-up turn in its own context. Composer commands: `/stop`, `/retry`,
-`/resume`, `/diff`, `/open` and `/back` (return to the list), `/exit` (your own
-session), `/help`; `ctrl+e` opens the full editor for a long message.
-
-`esc` clears a draft, then goes back to the browser; `ctrl+g` returns to your own
-session. Joining is a view: it changes nothing about the worker, its task or the
-run, and the budget and stall watchdog keep running.
+→ [Workers](https://loka1.github.io/pi-orchestra/Workers.html): background work and long jobs.
 
 ## Budgets, stalls and repair
 
@@ -321,6 +340,8 @@ before redoing anything. With `sessionMode: "session"`,
 `worker_resume dispatch=<id>` goes further and reopens the *same* session, so
 nothing the worker learned is lost.
 
+→ [Configuration](https://loka1.github.io/pi-orchestra/Configuration.html): every setting and default.
+
 ## Cycles, retention and limits
 
 `task_create deps=` and `task_update deps=` refuse a dependency loop and print
@@ -329,6 +350,8 @@ that is already on disk is shown as `⊘ blocked` with that note until the graph
 fixed. `orchestra action=prune days=<n> dryRun=<bool>` (or `/orchestra prune 30`)
 deletes archived run directories and orphaned logs/prompts/mail/exports older
 than the window — live state is never touched.
+
+→ [Configuration](https://loka1.github.io/pi-orchestra/Configuration.html): every setting and default.
 
 ## Split decisions and search
 
@@ -341,6 +364,8 @@ land a decision that affects three parallel workers.
 `/orchestra grep <text>` prints the same. Secrets never reach the logs in the
 first place: API keys, tokens, JWTs and `password=`-style assignments are
 redacted before a line is appended.
+
+→ [Commands](https://loka1.github.io/pi-orchestra/Commands.html): actions and filters.
 
 ## Metrics and export
 
@@ -356,6 +381,8 @@ timeline event with cumulative cost and turns.
 goal, task table, each worker's report, failures, diff stats and the cost
 regression — and writes it to `.pi/orchestra/exports/<runId>.md`. That is the
 file to paste into a PR.
+
+→ [Commands](https://loka1.github.io/pi-orchestra/Commands.html): metrics, export, report.
 
 ## Templates
 
@@ -386,6 +413,8 @@ A `## Heading` is a task title; `spec:`, `agent:`, `model:`, `thinking:` and
 else becomes the spec. A template with no tasks is ignored, and a missing
 dependency fails with the task that asked for it. `config/templates/` ships a
 ready-made `review-squad.md`.
+
+→ [Configuration](https://loka1.github.io/pi-orchestra/Configuration.html): templates and config.
 
 ## Configuration
 
@@ -475,6 +504,8 @@ model and `modelNote` says so; if that is unavailable too, the dispatch is marke
 warning instead of silently running something else. `worker_start`, `worker_show`,
 `worker_read` and the browser all print `(provider) model`.
 
+→ [Configuration](https://loka1.github.io/pi-orchestra/Configuration.html): every setting and default.
+
 ## Agents
 
 Workers use the same agent definitions as pi's bundled subagent example — markdown with YAML frontmatter:
@@ -493,6 +524,8 @@ You review code and report findings ordered by severity. You do not edit files.
 
 Locations: `~/.pi/agent/agents/*.md` (user) and `.pi/agents/*.md` (project, overrides by name). The system prompt is appended to the worker's prompt with `--append-system-prompt`, so workers keep pi's full tool behaviour.
 
+→ [Configuration](https://loka1.github.io/pi-orchestra/Configuration.html): agent files and overrides.
+
 ## How it works
 
 1. `worker_start` creates a dispatch in `.pi/orchestra/state.json`, writes the agent prompt to `.pi/orchestra/prompts/<id>.md`, and spawns
@@ -505,12 +538,16 @@ Locations: `~/.pi/agent/agents/*.md` (user) and `.pi/agents/*.md` (project, over
 
 No ports, no daemon, no external state store. The only requirement is a working `pi` on `PATH` (or `workerCommand`).
 
+→ [Workers](https://loka1.github.io/pi-orchestra/Workers.html): processes, state and logs.
+
 ## Safety
 
 - Workers share your working directory and filesystem. They can edit what you let their tools edit; use agent `tools` to restrict them.
 - Project agents (`.pi/agents/`) are repo-controlled prompts. Only use them in repositories you trust.
 - `workerIsolation` starts workers with only built-in tools and this extension, which also means provider plugins loaded as extensions are not available inside workers. Set `"workerIsolation": false` if a worker needs your full extension stack.
 - A worker dialog (confirm/select) is auto-cancelled because workers are headless; prefer isolated workers or non-interactive extensions.
+
+→ [Workers](https://loka1.github.io/pi-orchestra/Workers.html): isolation and prompts.
 
 ## Documentation
 
