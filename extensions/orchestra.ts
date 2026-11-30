@@ -34,6 +34,7 @@ import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./li
 import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
 import { metricsJsonl, metricsTable, regressionLine, runMetrics } from "./lib/metrics.ts";
 import { diffReport, gitDiff, gitHead } from "./lib/git.ts";
+import { planRetry } from "./lib/retry.ts";
 import {
 	browseItems,
 	dispatchGlyph,
@@ -777,6 +778,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		resumeFrom?: Dispatch;
 		retryOf?: Dispatch;
 		message?: string;
+		retries?: number;
 	}): Promise<{ dispatch: Dispatch; worker: WorkerProcess }> {
 		const cwd = runtime.cwd;
 		const live = liveDispatches(runtime.state, activeRun(runtime.state)?.id);
@@ -867,6 +869,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			retryOf: input.retryOf?.id,
 			// A retry continues the same work, so keep the original base commit.
 			baseCommit: input.retryOf?.baseCommit ?? gitHead(cwd),
+			attempt: (input.retryOf?.attempt ?? 0) + 1,
+			retries: input.retries ?? input.retryOf?.retries ?? runtime.config.retries,
 			keepOpen: runtime.config.keepOpen,
 		});
 
@@ -1014,6 +1018,38 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		].join("\n");
 	}
 
+	/** Queue a repair dispatch when the policy allows one. */
+	function scheduleRetry(dispatch: Dispatch): void {
+		const decision = planRetry(dispatch, runtime.config, { runExhausted: Boolean(dispatch.budgetUsd) });
+		if (!decision.retry) return;
+		dispatch.retryAt = new Date(Date.now() + decision.delayMs).toISOString();
+		persist();
+		if (lastCtx) {
+			notify(lastCtx, `Retrying ${dispatch.id} (${decision.reason}) after ${dispatch.status}.`);
+		}
+		const timer = setTimeout(() => {
+			const current = runtime.state.dispatches[dispatch.id];
+			if (!current) return;
+			current.retryAt = undefined;
+			void startWorker({
+				ctx: lastCtx as ExtensionContext,
+				spec: current.spec,
+				agentName: current.agent,
+				taskId: current.taskId,
+				model: current.model,
+				provider: current.provider,
+				thinking: current.thinking,
+				tools: current.tools,
+				budgetUsd: current.budgetUsd,
+				budgetMs: current.budgetMs,
+				retryOf: current,
+			}).catch((error) => {
+				if (lastCtx) notify(lastCtx, `Retry of ${current.id} failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+			});
+		}, decision.delayMs);
+		timer.unref?.();
+	}
+
 	/** Prompt for a repair attempt: the old failure is part of the brief. */
 	function retryPreamble(
 		dispatch: Dispatch,
@@ -1109,6 +1145,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			runtime.workers.delete(dispatchId);
 		}
 
+		// Queue a repair dispatch before the wake-up, so the report can mention it.
+		scheduleRetry(dispatch);
+
 		if (runtime.config.notifyOnSettle) {
 			const task = dispatch.taskId ? runtime.state.tasks[dispatch.taskId] : undefined;
 			wake(dispatchReport(dispatch, task, text), "orchestra", {
@@ -1181,6 +1220,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			),
 			retryOf: Type.Optional(
 				Type.String({ description: "worker_start: repair this dispatch — reuse its spec/agent/tools and prepend the failure." }),
+			),
+			retries: Type.Optional(
+				Type.Number({ description: "worker_start: extra attempts after a failure (0 = none, default from config)." }),
 			),
 			filter: Type.Optional(
 				Type.String({ description: "Only rows matching this text (title, id, agent or status). Used by status/task_list/worker_list." }),
@@ -1343,6 +1385,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						budgetMs: params.budgetMs,
 						retryOf: params.retryOf ? requireDispatch(params.retryOf) : undefined,
 						message: params.message,
+						retries: params.retries,
 					});
 					return textResult(
 						`${dispatchGlyph(dispatch)} Started ${dispatch.agent} worker ${dispatch.id} (pid ${dispatch.pid ?? "?"}) model=${formatModel(dispatch)}.${dispatch.modelNote ? `\nNote: ${dispatch.modelNote}` : ""} End your turn or use orchestra_wait; you will be woken when it settles.`,
@@ -1403,7 +1446,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 							dispatch.budgetUsd ? ` · budget $${dispatch.budgetUsd}` : ""
 						}${dispatch.budgetMs ? ` · ${Math.round(dispatch.budgetMs / 1000)}s` : ""}`,
 						`activity: last event ${dispatch.lastEventAt ?? "?"}${dispatch.stalledAt ? ` · ⚠ stalled since ${dispatch.stalledAt}` : ""}`,
-						dispatch.error ? `error: ${dispatch.error}` : "",
+						dispatch.retryAt ? `retry: queued for ${dispatch.retryAt} (attempt ${(dispatch.attempt ?? 1) + 1})` : "",
+		dispatch.error ? `error: ${dispatch.error}` : "",
 						"",
 						"## Spec",
 						dispatch.spec,

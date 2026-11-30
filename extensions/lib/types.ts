@@ -93,6 +93,12 @@ export interface Dispatch {
 	retryOf?: string;
 	/** git HEAD when the worker started, so its changes can be reviewed. */
 	baseCommit?: string;
+	/** 1-based attempt number; a repair dispatch carries the previous one + 1. */
+	attempt?: number;
+	/** Extra attempts allowed for this dispatch (0 or undefined = no retry). */
+	retries?: number;
+	/** Set while a retry is queued, so the coordinator can show it. */
+	retryAt?: string;
 	/** Why the coordinator stopped it, as opposed to the worker finishing. */
 	stopReason?: "budget" | "stall" | "user" | "timeout";
 	/** Human-readable explanation of the stop/budget event. */

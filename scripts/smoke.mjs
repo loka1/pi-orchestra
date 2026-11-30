@@ -66,6 +66,7 @@ import {
 	resolveModelChoice,
 } from "../extensions/lib/providers.ts";
 import { diffReport, gitDiff, gitHead, isCommit } from "../extensions/lib/git.ts";
+import { planRetry } from "../extensions/lib/retry.ts";
 import { metricsJsonl, metricsTable, regressionLine, runMetrics, sparkline } from "../extensions/lib/metrics.ts";
 import { getPiInvocation } from "../extensions/lib/worker.ts";
 import { DEFAULT_CONFIG, loadConfig, resolveStateDir } from "../extensions/lib/config.ts";
@@ -587,6 +588,32 @@ await test("templates parse into a run and ordered tasks", () => {
 	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
 	assert.equal(findTemplate(cwd, "missing"), undefined);
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("retry planning honours attempts, backoff and deliberate stops", () => {
+	const policy = { retries: 2, retryBackoffMs: 1000 };
+	const failed = { status: "failed", attempt: 1, stopReason: undefined, resumedFrom: undefined };
+
+	const first = planRetry(failed, policy);
+	assert.equal(first.retry, true);
+	assert.equal(first.nextAttempt, 2);
+	assert.equal(first.delayMs, 1000, "first retry waits the base delay");
+	assert.match(first.reason, /attempt 2 of 3/);
+
+	const second = planRetry({ ...failed, attempt: 2 }, policy);
+	assert.equal(second.retry, true);
+	assert.equal(second.delayMs, 2000, "backoff doubles");
+	const third = planRetry({ ...failed, attempt: 3 }, policy);
+	assert.equal(third.retry, false);
+	assert.match(third.reason, /was the last/);
+
+	assert.equal(planRetry({ ...failed, retries: 0 }, policy).retry, false, "per-dispatch 0 disables");
+	assert.equal(planRetry({ ...failed, stopReason: "budget" }, policy).retry, false, "budget kills are deliberate");
+	assert.equal(planRetry({ ...failed, status: "stopped" }, policy).retry, false);
+	assert.equal(planRetry({ ...failed, status: "settled" }, policy).retry, false);
+	assert.equal(planRetry({ ...failed, resumedFrom: "d1" }, policy).retry, false, "resumed sessions are not retried");
+	assert.equal(planRetry(failed, policy, { runExhausted: true }).retry, false);
+	assert.equal(planRetry({ ...failed, attempt: 1 }, { retries: 1, retryBackoffMs: 0 }).delayMs, 0);
 });
 
 await test("orphaned workers are separated from lost ones", () => {

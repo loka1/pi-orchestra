@@ -234,6 +234,8 @@ export function createDispatch(
 		resumedFrom?: string;
 		retryOf?: string;
 		baseCommit?: string;
+		attempt?: number;
+		retries?: number;
 		keepOpen: boolean;
 	},
 ): Dispatch {
@@ -253,6 +255,8 @@ export function createDispatch(
 		resumedFrom: input.resumedFrom,
 		retryOf: input.retryOf,
 		baseCommit: input.baseCommit,
+		attempt: input.attempt ?? 1,
+		retries: input.retries,
 		lastEventAt: nowIso(),
 		thinking: input.thinking,
 		tools: input.tools,
