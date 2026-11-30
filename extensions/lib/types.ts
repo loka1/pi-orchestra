@@ -30,6 +30,8 @@ export interface Run {
 	budgetUsd?: number;
 	/** Set when the run hit its budget or was stopped as a whole. */
 	budgetNote?: string;
+	/** budgetAction "ask" hit the ceiling: live workers keep going, new ones wait. */
+	budgetPaused?: boolean;
 	/** Template the run was created from, for cost comparisons. */
 	template?: string;
 	createdAt: string;

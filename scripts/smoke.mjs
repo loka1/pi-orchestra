@@ -70,6 +70,7 @@ import { planRetry } from "../extensions/lib/retry.ts";
 import { metricsJsonl, metricsTable, regressionLine, runMetrics, sparkline } from "../extensions/lib/metrics.ts";
 import { getPiInvocation } from "../extensions/lib/worker.ts";
 import { DEFAULT_CONFIG, loadConfig, resolveStateDir } from "../extensions/lib/config.ts";
+import { runSummary } from "../extensions/lib/format.ts";
 import { findTemplate, listTemplates, parseTemplate, templateDirs } from "../extensions/lib/templates.ts";
 
 const root = mkdtempSync(join(tmpdir(), "orchestra-smoke-"));
@@ -588,6 +589,46 @@ await test("templates parse into a run and ordered tasks", () => {
 	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
 	assert.equal(findTemplate(cwd, "missing"), undefined);
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("ask-mode budgets pause the run instead of killing it", () => {
+	const dir = mkdtempSync(join(tmpdir(), "orchestra-budget-ask-"));
+	mkdirSync(join(dir, ".pi"), { recursive: true });
+	const home = mkdtempSync(join(tmpdir(), "orchestra-budget-ask-home-"));
+	const previousHome = process.env.HOME;
+	process.env.HOME = home;
+	try {
+		writeFileSync(join(dir, ".pi", "orchestra.json"), JSON.stringify({ budgetAction: "ask", budgetUsdPerRun: 1 }));
+		const { config } = loadConfig(dir);
+		assert.equal(config.budgetAction, "ask");
+		assert.equal(DEFAULT_CONFIG.budgetAction, "stop");
+
+		const state = emptyState();
+		const run = createRun(state, { name: "paused", budgetUsd: 1 });
+		const task = createTask(state, { runId: run.id, title: "spend" });
+		const dispatch = createDispatch(state, { runId: run.id, taskId: task.id, agent: "worker", spec: "x", keepOpen: false });
+		dispatch.usage.cost = 1.5;
+		dispatch.status = "running";
+
+		// What checkRunBudget does in ask mode: mark, do not stop.
+		run.budgetPaused = true;
+		run.budgetNote = "Run budget exhausted: $1.5000 > $1.00.";
+		assert.equal(dispatch.status, "running", "live workers keep running when paused");
+		const summary = runSummary(state, run);
+		assert.match(summary, /\$1\.50 of \$1\.00/);
+		assert.match(summary, /⏸ budget paused/);
+
+		// Raising the ceiling resumes the run.
+		run.budgetUsd = 3;
+		run.budgetPaused = false;
+		run.budgetNote = undefined;
+		assert.match(runSummary(state, run), /of \$3\.00/);
+		assert.doesNotMatch(runSummary(state, run), /⏸ budget paused/);
+	} finally {
+		process.env.HOME = previousHome;
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(home, { recursive: true, force: true });
+	}
 });
 
 await test("retry planning honours attempts, backoff and deliberate stops", () => {

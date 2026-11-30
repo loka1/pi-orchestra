@@ -96,6 +96,7 @@ const COORDINATOR_ACTIONS = [
 	"export",
 	"prune",
 	"diff",
+	"budget",
 	"reset",
 ] as const;
 
@@ -689,10 +690,24 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		if (!budget || budget <= 0) return false;
 		const usage = totalUsage(runtime.state, run.id);
 		if (usage.cost <= budget) return false;
+		const ask = runtime.config.budgetAction === "ask";
 		const note = `Run budget exhausted: $${usage.cost.toFixed(4)} > $${budget.toFixed(2)}.`;
-		if (run.budgetNote === note) return true;
+		if (run.budgetNote === note && run.budgetPaused === ask) return true;
 		run.budgetNote = note;
 		run.updatedAt = nowIso();
+		if (ask) {
+			// Pause: live workers finish what they are doing, nothing new starts.
+			run.budgetPaused = true;
+			persist();
+			if (lastCtx) {
+				notify(
+					lastCtx,
+					`${note} Live workers keep running; new ones are paused. Raise it with orchestra action=budget usd=<n>.`,
+					"warning",
+				);
+			}
+			return true;
+		}
 		for (const dispatch of liveDispatches(runtime.state, run.id)) {
 			void stopDispatch(dispatch, "budget", note);
 		}
@@ -790,7 +805,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 
 		const run = runOf(runtime.state);
 		if (checkRunBudget(run)) {
-			throw new Error(`${run.budgetNote} Archive the run, raise budgetUsdPerRun, or start a new run.`);
+			throw new Error(
+				run.budgetPaused
+					? `${run.budgetNote} The run is paused: raise it with orchestra action=budget usd=<n>.`
+					: `${run.budgetNote} Archive the run, raise budgetUsdPerRun, or start a new run.`,
+			);
 		}
 		let task: Task | undefined;
 		if (input.taskId) {
@@ -1206,6 +1225,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				Type.Number({ description: "prune: delete archived runs and orphaned files older than this many days (default 30)." }),
 			),
 			dryRun: Type.Optional(Type.Boolean({ description: "prune: report what would be deleted without deleting." })),
+			// action=budget reuses `budgetUsd`.
 			budgetUsd: Type.Optional(
 				Type.Number({ description: "Cost ceiling in USD for this worker (worker_start) or run (run_create)." }),
 			),
@@ -1593,6 +1613,31 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					return textResult(
 						diffReport(summary, `dispatch ${dispatch.id} (${dispatch.agent}, ${dispatch.status})`),
 						{ dispatchId: dispatch.id, baseCommit: base, files: summary?.files ?? [] },
+					);
+				}
+
+				case "budget": {
+					const run = params.runId ? runtime.state.runs[params.runId] : (activeRun(runtime.state) ?? undefined);
+					if (!run) throw new Error("No run to budget. Pass runId or create a run first.");
+					const usage = totalUsage(runtime.state, run.id);
+					if (params.budgetUsd === undefined) {
+						const ceiling = run.budgetUsd ?? runtime.config.budgetUsdPerRun;
+						return textResult(
+							`${run.name}: spent ${formatCost(usage.cost)}${ceiling ? ` of ${formatCost(ceiling)}` : " (no ceiling)"}${
+								run.budgetPaused ? " · paused" : ""
+							}${run.budgetNote ? `\n${run.budgetNote}` : ""}\nRaise it with action=budget budgetUsd=<n>.`,
+						);
+					}
+					run.budgetUsd = params.budgetUsd;
+					run.budgetPaused = false;
+					run.budgetNote = undefined;
+					run.updatedAt = nowIso();
+					persist();
+					refreshUI(ctx);
+					return textResult(
+						`${run.name}: ceiling is now ${formatCost(params.budgetUsd)} (spent ${formatCost(usage.cost)}).${
+							run.budgetPaused ? "" : " New workers may start again."
+						}`,
 					);
 				}
 
@@ -2395,6 +2440,32 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					return;
 				}
 
+				case "budget": {
+					const run = activeRun(runtime.state);
+					if (!run) {
+						notify(ctx, "No active run to budget.", "warning");
+						return;
+					}
+					const usage = totalUsage(runtime.state, run.id);
+					const ceiling = Number(arg.trim());
+					if (!arg.trim() || !Number.isFinite(ceiling) || ceiling <= 0) {
+						notify(
+							ctx,
+							`${run.name}: spent ${formatCost(usage.cost)}${run.budgetUsd ? ` of ${formatCost(run.budgetUsd)}` : " (no ceiling)"}${
+								run.budgetPaused ? " · paused" : ""
+							}\nUsage: /orchestra budget <usd>`,
+						);
+						return;
+					}
+					run.budgetUsd = ceiling;
+					run.budgetPaused = false;
+					run.budgetNote = undefined;
+					run.updatedAt = nowIso();
+					persist();
+					refreshUI(ctx);
+					notify(ctx, `${run.name}: ceiling is now ${formatCost(ceiling)} (spent ${formatCost(usage.cost)}).`);
+					return;
+				}
 				case "prune": {
 					const dryRun = /--dry-run|dry/.test(arg);
 					const days = Number(arg.replace(/--\S+/g, "").trim() || 30);

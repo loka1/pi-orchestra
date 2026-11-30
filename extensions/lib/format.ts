@@ -627,7 +627,10 @@ export function runSummary(state: OrchestraState, run: Run): string {
 		`run ${run.id} "${run.name}" — ${run.status}`,
 		run.goal ? `goal: ${run.goal}` : undefined,
 		`tasks: ${tasks.length} (${done} done, ${failed} failed) · workers: ${dispatches.length} (${running} active)`,
-		`usage: ${usage.turns} turns · ↑${formatTokens(usage.input)} ↓${formatTokens(usage.output)} · ${formatCost(usage.cost)}`,
+		`usage: ${usage.turns} turns · ↑${formatTokens(usage.input)} ↓${formatTokens(usage.output)} · ${formatCost(usage.cost)}${
+			run.budgetUsd ? ` of ${formatCost(run.budgetUsd)}` : ""
+		}`,
+		run.budgetPaused ? `⏸ budget paused — ${run.budgetNote ?? "ceiling reached"}` : run.budgetNote,
 	]
 		.filter(Boolean)
 		.join("\n");
