@@ -15,6 +15,7 @@
 ## Quick links
 
 - Repository: https://github.com/loka1/pi-orchestra
+- Docs site: https://loka1.github.io/pi-orchestra/ (built from `wiki/` on every change)
 - npm: `@loka1/pi-orchestra`
 - Install: `pi install npm:@loka1/pi-orchestra`
 

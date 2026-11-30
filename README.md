@@ -512,10 +512,15 @@ No ports, no daemon, no external state store. The only requirement is a working 
 - `workerIsolation` starts workers with only built-in tools and this extension, which also means provider plugins loaded as extensions are not available inside workers. Set `"workerIsolation": false` if a worker needs your full extension stack.
 - A worker dialog (confirm/select) is auto-cancelled because workers are headless; prefer isolated workers or non-interactive extensions.
 
+## Documentation
+
+- **Docs site:** <https://loka1.github.io/pi-orchestra/> — every page in `wiki/` is built and deployed on each change (Installation, Configuration, Commands, Browsing, Workers).
+- **GitHub wiki:** the same pages are mirrored there once the wiki exists. GitHub only creates `<repo>.wiki.git` when a page is first saved in the web UI — no API call and no push can do it — so the `Sync wiki` workflow validates the pages and warns until that one-time step is done. The docs site does not have that prerequisite.
+
 ## Limitations
 
 - One coordinator per state directory. Two pi sessions sharing `.pi/orchestra/` would fight over `state.json`.
-- Workers started before a coordinator restart are marked `lost`; they cannot be reattached.
+- A worker whose process died while the coordinator was down is marked `lost`; a process that outlived the coordinator is `orphaned` — still alive, stoppable and resumable.
 - No git-worktree isolation yet: workers run in the coordinator's cwd.
 - Worker usage is reported in its dispatch, but is not added to the coordinator's own cost totals.
 

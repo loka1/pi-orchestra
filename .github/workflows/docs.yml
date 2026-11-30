@@ -1,0 +1,60 @@
+name: Docs site
+
+# Publishes `wiki/` to GitHub Pages.
+#
+# The GitHub wiki itself cannot be created by an API or a git push: GitHub only
+# creates `<repo>.wiki.git` after a page is saved once in the web UI. Pages has no
+# such prerequisite, so this is the documentation surface that always works.
+# `wiki/` stays the single source, and `Sync wiki` mirrors it once a wiki exists.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "wiki/**"
+      - "scripts/wiki-site.mjs"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: docs
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build the site from wiki/
+        run: node scripts/wiki-site.mjs wiki _site
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./_site
+          destination: ./_site_build
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./_site_build
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

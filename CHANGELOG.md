@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Docs site.** `wiki/` is built into a GitHub Pages site
+  (<https://loka1.github.io/pi-orchestra/>) by `docs.yml` on every change:
+  `scripts/wiki-site.mjs` rewrites GitHub-wiki `[[Page]]` links to plain markdown
+  and turns `Home.md` into the landing page. The GitHub wiki mirror still exists,
+  but GitHub only creates `<repo>.wiki.git` after a page is saved once in the web
+  UI, so the site is the surface that always publishes.
+
 - **Joined worker chat.** `/orchestra join <dispatch>` (or `j` in the browser)
   opens one worker's conversation full-screen and lets you type into it: a steer
   while it runs, a follow-up turn once it has settled. Header shows status, model,

@@ -37,6 +37,7 @@ import {
 	storePaths,
 } from "../extensions/lib/state.ts";
 import { ORCHESTRA_COMMANDS, completeOrchestraArgument } from "../extensions/lib/commands.ts";
+import { buildWikiSite, rewriteWikiLinks } from "./wiki-site.mjs";
 import { matchesItem, parseFilter } from "../extensions/lib/format.ts";
 import { emptyState } from "../extensions/lib/types.ts";
 import { pendingQuestions, postQuestion, readAnswer, waitForAnswer, writeAnswer } from "../extensions/lib/mail.ts";
@@ -598,6 +599,34 @@ await test("templates parse into a run and ordered tasks", () => {
 	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
 	assert.equal(findTemplate(cwd, "missing"), undefined);
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("wiki pages turn into a linked site", () => {
+	const dir = mkdtempSync(join(tmpdir(), "orch-wiki-"));
+	const src = join(dir, "wiki");
+	mkdirSync(src, { recursive: true });
+	writeFileSync(join(src, "Home.md"), "# pi-orchestra\n\n- [[Installation]]\n- [[Commands|the command list]]\n");
+	writeFileSync(join(src, "Installation.md"), "# Installation\n\nBack to [[Home]].\n");
+	writeFileSync(join(src, "Commands.md"), "# Commands\n");
+	const out = join(dir, "site");
+	const pages = buildWikiSite(src, out);
+
+	assert.equal(pages.length, 3);
+	assert.equal(rewriteWikiLinks("see [[Installation]]"), "see [Installation](Installation.html)");
+	assert.equal(rewriteWikiLinks("see [[Commands|the list]]"), "see [the list](Commands.html)");
+	assert.equal(
+		rewriteWikiLinks("[[a]] and [[b|B label]]"),
+		"[a](a.html) and [B label](b.html)",
+		"both forms are rewritten",
+	);
+
+	const home = readFileSync(join(out, "Home.md"), "utf8");
+	assert.match(home, /\[Installation\]\(Installation\.html\)/);
+	assert.doesNotMatch(home, /\[\[/, "no wiki links survive");
+	assert.equal(readFileSync(join(out, "index.md"), "utf8"), home, "Home becomes the landing page");
+	assert.match(readFileSync(join(out, "_config.yml"), "utf8"), /^title: pi-orchestra/m);
+	assert.equal(readFileSync(join(out, "Installation.md"), "utf8").includes("[Home](Home.html)"), true);
+	rmSync(dir, { recursive: true, force: true });
 });
 
 await test("/orchestra completes its commands and live ids", () => {
