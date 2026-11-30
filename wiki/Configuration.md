@@ -21,6 +21,7 @@ file is ignored as a whole, so a typo never stops pi from starting.
   "workerIsolation": true,
   "widgetMaxLines": 8,
   "widgetShowSettled": false,
+  "providerExtensions": [],
   "sessionMode": "no-session",
   "agents": {
     "reviewer": { "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": ["read", "grep", "ls"] }
@@ -41,6 +42,7 @@ file is ignored as a whole, so a typo never stops pi from starting.
 | `workerCommand` | *(auto)* | Explicit pi executable for workers. Auto-detection uses the running runtime, then `pi`. |
 | `widgetMaxLines` | `8` | Rows in the always-on widget before `+N more · /orchestra browse` (the hint row is extra). |
 | `widgetShowSettled` | `false` | Show settled/done rows in the widget instead of collapsing them into a counter. |
+| `providerExtensions` | `[]` | Extension files (or `npm:`/`git:` package specs) an isolated worker must load to reach its provider. Discovered from your installed packages when possible. |
 | `stateDir` | `.pi/orchestra` | Where `state.json`, `logs/`, `mail/` and `prompts/` live. |
 | `agents` | `{}` | Per-agent overrides of model, thinking level or tool list. |
 
@@ -70,7 +72,9 @@ Resolution order for a worker's model:
 `thinking` resolves the same way through `--thinking`.
 
 Use the same model string pi stores in `defaultModel` (for example
-`deepseek/deepseek-v4.1-flash`). With `workerIsolation: true` the worker does not load
+`deepseek/deepseek-v4.1-flash`). A worker receives `--provider <name> --model <id>`, so
+add `provider:` next to `model:` when the same id exists on several providers; otherwise
+the provider is taken from the coordinator's catalogue. With `workerIsolation: true` the worker does not load
 provider extensions, so a bare model id resolves to the first configured provider that
 offers it. A fully qualified `provider/id` is only needed when several loaded providers
 share an id — and in that case it is the *coordinator* that needs the qualified form.

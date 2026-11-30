@@ -53,6 +53,16 @@ import {
 	createDetailComponent,
 	detailTitle,
 } from "./ui/browse.ts";
+import {
+	type ModelRef,
+	formatModel,
+	pickAvailableModel,
+	probeArgs,
+	probeModel,
+	providerExtensions,
+	resolveExtensions,
+	resolveModelChoice,
+} from "./lib/providers.ts";
 import { type PiInvocation, WorkerProcess, getPiInvocation } from "./lib/worker.ts";
 
 const COORDINATOR_ACTIONS = [
@@ -423,28 +433,84 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		return names.length > 0 ? names.join(", ") : "none (create ~/.pi/agent/agents/<name>.md)";
 	}
 
+	/** The coordinator's own model, as `{provider, id}`. */
+	function currentModel(ctx: ExtensionContext | undefined): ModelRef | undefined {
+		const model = ctx?.model as { id?: string; provider?: string } | undefined;
+		if (!model?.id) return undefined;
+		const provider = typeof model.provider === "string" ? model.provider : undefined;
+		return { provider, id: model.id };
+	}
+
+	/** Every model the coordinator can see, used to disambiguate a bare id. */
+	function knownModels(ctx: ExtensionContext | undefined): ModelRef[] {
+		try {
+			const models = ctx?.modelRegistry?.getAll() ?? [];
+			return models.map((model) => ({ provider: model.provider, id: model.id }));
+		} catch {
+			return [];
+		}
+	}
+
+	/** Extension files that make `provider` available in an isolated worker. */
+	function extensionsForProvider(provider: string | undefined, cwd: string): string[] {
+		if (!provider) return [];
+		try {
+			return providerExtensions(provider, cwd);
+		} catch {
+			return [];
+		}
+	}
+
 	/**
-	 * The coordinator's model, in the form pi itself stores in settings (`defaultModel`).
-	 * Passing the bare id keeps working when a provider is registered by an extension that
-	 * `--no-extensions` disabled in the worker.
+	 * Ask a throwaway pi process whether it can see `model` with the same flags
+	 * the worker would get. Cached per model, so it costs one spawn at most.
 	 */
-	function currentModel(ctx: ExtensionContext | undefined): string | undefined {
-		const model = ctx?.model as { id?: string } | undefined;
-		return model?.id || undefined;
+	async function workerSees(model: ModelRef | undefined, extensions: string[], cwd: string): Promise<boolean> {
+		if (!model?.id) return true;
+		// Without isolation the worker loads the coordinator's extensions, so the
+		// coordinator's own registry already answers the question (and probing would
+		// mean loading this extension in a child process).
+		if (!runtime.config.workerIsolation) {
+			if (!model.provider) return true;
+			return knownModels(lastCtx).some((known) => known.id === model.id && known.provider === model.provider);
+		}
+		try {
+			const invocation = getPiInvocation(
+				probeArgs({ isolated: true, extensions }),
+				runtime.config.workerCommand,
+			);
+			return await probeModel({
+				command: invocation.command,
+				args: invocation.args,
+				cwd,
+				provider: model.provider,
+				id: model.id,
+			});
+		} catch {
+			return false;
+		}
 	}
 
 	function buildArgs(input: {
 		model?: string;
+		provider?: string;
 		thinking?: string;
 		tools?: string[];
 		systemPromptPath?: string;
+		extensions?: string[];
 	}): string[] {
 		const args = ["--mode", "rpc"];
 		if (runtime.config.sessionMode === "no-session") args.push("--no-session");
 		if (runtime.config.workerIsolation) {
 			// Load this extension only: no MCP servers, no other extensions, no interactive gates.
 			args.push("--no-extensions", "-e", selfExtensionPath());
+			for (const file of input.extensions ?? []) {
+				if (file !== selfExtensionPath()) args.push("-e", file);
+			}
 		}
+		// `--provider` first: a bare `--model deepseek/x` would otherwise be read as
+		// provider/id and silently resolve to another provider's model.
+		if (input.provider) args.push("--provider", input.provider);
 		if (input.model) args.push("--model", input.model);
 		if (input.thinking) args.push("--thinking", input.thinking);
 		if (input.tools && input.tools.length > 0) {
@@ -471,6 +537,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		agentName?: string;
 		taskId?: string;
 		model?: string;
+		provider?: string;
 		thinking?: string;
 		tools?: string[];
 	}): Promise<{ dispatch: Dispatch; worker: WorkerProcess }> {
@@ -499,13 +566,35 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		}
 
 		const override = runtime.config.agents[agent.name] ?? {};
-		const model =
-			input.model ??
-			override.model ??
-			agent.model ??
-			(runtime.config.inheritModel ? currentModel(input.ctx) : undefined);
+		const inherited = currentModel(input.ctx);
+		const requested: ModelRef | undefined = resolveModelChoice({
+			requested: { model: input.model, provider: input.provider },
+			agent: {
+				model: override.model ?? agent.model,
+				provider: override.provider ?? agent.provider,
+			},
+			inherited,
+			known: knownModels(input.ctx),
+			inherit: runtime.config.inheritModel,
+		});
 		const thinking = input.thinking ?? override.thinking ?? agent.thinking;
 		const tools = input.tools ?? override.tools ?? agent.tools;
+
+		// Make the provider available inside the isolated worker, then prove the worker
+		// really sees the model; otherwise use the coordinator's model instead of letting
+		// pi fuzzy-match something else.
+		const configuredExtensions = resolveExtensions(runtime.config.providerExtensions, cwd);
+		const extensionsFor = (model: ModelRef | undefined) => [
+			...new Set([...configuredExtensions, ...extensionsForProvider(model?.provider, cwd)]),
+		];
+		const picked = await pickAvailableModel({
+			requested,
+			inherited,
+			sees: (model) => workerSees(model, extensionsFor(model), cwd),
+		});
+		const model = picked.model;
+		const modelNote = picked.note;
+		const extensions = extensionsFor(model);
 
 		const spec = input.spec.trim();
 		if (!spec) throw new Error("A worker needs a non-empty spec.");
@@ -515,7 +604,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			taskId: task?.id,
 			agent: agent.name,
 			spec,
-			model,
+			model: model?.id,
+			provider: model?.provider,
+			modelNote,
 			thinking,
 			tools,
 			keepOpen: runtime.config.keepOpen,
@@ -530,7 +621,14 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		}
 
 		const invocation: PiInvocation = getPiInvocation(
-			buildArgs({ model, thinking, tools, systemPromptPath }),
+			buildArgs({
+				model: model?.id,
+				provider: model?.provider,
+				thinking,
+				tools,
+				systemPromptPath,
+				extensions,
+			}),
 			runtime.config.workerCommand,
 		);
 
@@ -699,7 +797,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			title: Type.Optional(Type.String()),
 			description: Type.Optional(Type.String()),
 			agent: Type.Optional(Type.String()),
-			model: Type.Optional(Type.String()),
+			model: Type.Optional(Type.String({ description: "Model id for the worker (default: inherit the coordinator's)." })),
+			provider: Type.Optional(Type.String({ description: "Provider that serves `model`, when the id alone is ambiguous." })),
 			thinking: Type.Optional(Type.String()),
 			tools: Type.Optional(Type.Array(Type.String())),
 			spec: Type.Optional(Type.String()),
@@ -830,11 +929,12 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						agentName: params.agent ?? task?.agent,
 						taskId: params.taskId,
 						model: params.model,
+						provider: params.provider,
 						thinking: params.thinking,
 						tools: params.tools,
 					});
 					return textResult(
-						`${dispatchGlyph(dispatch)} Started ${dispatch.agent} worker ${dispatch.id} (pid ${dispatch.pid ?? "?"}) model=${dispatch.model ?? "default"}. End your turn or use orchestra_wait; you will be woken when it settles.`,
+						`${dispatchGlyph(dispatch)} Started ${dispatch.agent} worker ${dispatch.id} (pid ${dispatch.pid ?? "?"}) model=${formatModel(dispatch)}.${dispatch.modelNote ? `\nNote: ${dispatch.modelNote}` : ""} End your turn or use orchestra_wait; you will be woken when it settles.`,
 						{ dispatchId: dispatch.id, taskId: dispatch.taskId },
 					);
 				}
@@ -856,7 +956,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					const body = [
 						`dispatch ${dispatch.id} — ${dispatch.agent} — ${dispatch.status}`,
 						`task: ${task?.title ?? "(free-form spec)"}`,
-						`model: ${dispatch.model ?? "default"}${dispatch.thinking ? ` thinking=${dispatch.thinking}` : ""}`,
+						`model: ${formatModel(dispatch)}${dispatch.thinking ? ` thinking=${dispatch.thinking}` : ""}${dispatch.modelNote ? `\nnote: ${dispatch.modelNote}` : ""}`,
 						`pid: ${dispatch.pid ?? "?"} · started ${dispatch.startedAt}${dispatch.endedAt ? ` · ended ${dispatch.endedAt}` : ""}`,
 						`usage: ${dispatch.usage.turns} turns · ${dispatch.usage.toolCalls} tools · ↑${formatTokens(
 							dispatch.usage.input,
@@ -878,7 +978,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					const dispatch = requireDispatch(params.dispatch);
 					const entries = readTranscript(logPath(dispatch.id), params.tailLines ?? 40);
 					const body = [
-						`dispatch ${dispatch.id} — ${dispatch.status}`,
+						`dispatch ${dispatch.id} — ${dispatch.status} — ${formatModel(dispatch)}${dispatch.modelNote ? `\nnote: ${dispatch.modelNote}` : ""}`,
 						transcriptText(entries) || "(no events yet)",
 					].join("\n");
 					return textResult(body, { dispatchId: dispatch.id });
@@ -1177,7 +1277,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			lines.push(
 				"",
 				`## Worker ${dispatch.id}`,
-				`agent ${dispatch.agent} · model ${dispatch.model ?? "default"} · pid ${dispatch.pid ?? "?"} · ${dispatch.usage.turns} turns · ${dispatch.usage.toolCalls} tools · ${formatCost(dispatch.usage.cost)}`,
+				`agent ${dispatch.agent} · model ${formatModel(dispatch)} · pid ${dispatch.pid ?? "?"} · ${dispatch.usage.turns} turns · ${dispatch.usage.toolCalls} tools · ${formatCost(dispatch.usage.cost)}`,
 				`started ${dispatch.startedAt}${dispatch.endedAt ? ` · ended ${dispatch.endedAt}` : ""}`,
 			);
 			if (dispatch.error) lines.push(`error: ${dispatch.error}`);

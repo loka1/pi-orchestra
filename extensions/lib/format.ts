@@ -14,6 +14,7 @@ import {
 	type Task,
 	isLiveStatus,
 } from "./types.ts";
+import { formatModel } from "./providers.ts";
 import { listDispatches, listTasks, totalUsage } from "./state.ts";
 
 // ---------------------------------------------------------------------------
@@ -303,7 +304,7 @@ export function browseItems(
 		for (const task of listTasks(state, run?.id)) {
 			const { status, dispatch } = effectiveTask(state, task);
 			const meta = [
-				dispatch ? `${shortId(dispatch.id)} · ${dispatch.agent}` : task.agent,
+				dispatch ? `${shortId(dispatch.id)} · ${dispatch.agent} · ${formatModel(dispatch)}` : task.agent,
 				dispatch ? `${dispatch.usage.turns} turns · ${formatCost(dispatch.usage.cost)}` : undefined,
 				task.deps.length ? `after ${task.deps.map(shortId).join(", ")}` : undefined,
 			]
@@ -334,7 +335,7 @@ export function browseItems(
 				title: task?.title ?? fit(dispatch.spec.split("\n")[0] ?? "", 80),
 				meta: [
 					dispatch.agent,
-					dispatch.model,
+					formatModel(dispatch),
 					`${dispatch.usage.turns} turns · ${dispatch.usage.toolCalls} tools · ${formatCost(dispatch.usage.cost)}`,
 					age(dispatch.startedAt),
 				]
@@ -434,6 +435,7 @@ export function dispatchReport(dispatch: Dispatch, task?: Task, body?: string): 
 	const lines: string[] = [];
 	lines.push(`${dispatchGlyph(dispatch)} Worker ${shortId(dispatch.id)} (${dispatch.agent}) — ${dispatch.status}`);
 	lines.push(`Task: ${title}`);
+	lines.push(`Model: ${formatModel(dispatch)}`);
 	if (dispatch.error) lines.push(`Error: ${dispatch.error}`);
 	if (dispatch.status === "timeout") {
 		lines.push(`Timeout: stopped after ${age(dispatch.startedAt, Date.parse(dispatch.endedAt ?? new Date().toISOString()))}${dispatch.lastToolCall ? ` (last tool: ${dispatch.lastToolCall})` : ""}.`);

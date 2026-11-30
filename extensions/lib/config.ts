@@ -15,6 +15,8 @@ export type SessionMode = "no-session" | "session";
 
 export interface AgentOverride {
 	model?: string;
+	/** Provider that serves `model`, when the bare id is ambiguous. */
+	provider?: string;
 	thinking?: string;
 	tools?: string[];
 }
@@ -47,6 +49,12 @@ export interface OrchestraConfig {
 	widgetMaxLines: number;
 	/** Show settled/done rows in the widget instead of collapsing them into a counter. */
 	widgetShowSettled: boolean;
+	/**
+	 * Extra extension files (or `npm:`/`git:` package specs) an isolated worker
+	 * should load — typically a provider package. Discovered automatically when
+	 * possible; this list is for the rest.
+	 */
+	providerExtensions: string[];
 	/** Per-agent overrides applied on top of the agent markdown frontmatter. */
 	agents: Record<string, AgentOverride>;
 }
@@ -62,6 +70,7 @@ export const DEFAULT_CONFIG: OrchestraConfig = {
 	workerIsolation: true,
 	widgetMaxLines: 8,
 	widgetShowSettled: false,
+	providerExtensions: [],
 	agents: {},
 };
 
@@ -103,6 +112,9 @@ function coerce(base: OrchestraConfig, patch: Record<string, unknown>): Orchestr
 		next.widgetMaxLines = Math.floor(patch.widgetMaxLines);
 	}
 	if (typeof patch.widgetShowSettled === "boolean") next.widgetShowSettled = patch.widgetShowSettled;
+	if (Array.isArray(patch.providerExtensions)) {
+		next.providerExtensions = patch.providerExtensions.filter((entry): entry is string => typeof entry === "string");
+	}
 
 	if (patch.agents && typeof patch.agents === "object" && !Array.isArray(patch.agents)) {
 		for (const [name, value] of Object.entries(patch.agents as Record<string, unknown>)) {

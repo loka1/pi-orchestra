@@ -39,6 +39,18 @@ import {
 	widgetRows,
 	workersTable,
 } from "../extensions/lib/format.ts";
+import {
+	formatModel,
+	installedPackages,
+	pickAvailableModel,
+	mentionsProvider,
+	parseModelList,
+	probeArgs,
+	providerExtensions,
+	providerOf,
+	resolveExtensions,
+	resolveModelChoice,
+} from "../extensions/lib/providers.ts";
 import { getPiInvocation } from "../extensions/lib/worker.ts";
 import { DEFAULT_CONFIG, loadConfig, resolveStateDir } from "../extensions/lib/config.ts";
 
@@ -288,6 +300,125 @@ await test("config merges defaults, global and project files", () => {
 	assert.equal(resolveStateDir(dir, projectOnly.config), join(dir, ".pi", "orchestra"));
 	rmSync(dir, { recursive: true, force: true });
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("a bare model id resolves to the coordinator's provider", () => {
+	const known = [
+		{ provider: "deepseek", id: "deepseek-v4-pro" },
+		{ provider: "deepseek", id: "deepseek/deepseek-v4.1-flash" },
+		{ provider: "commandcode", id: "deepseek/deepseek-v4.1-flash" },
+		{ provider: "commandcode", id: "claude-fable-5" },
+	];
+	// `deepseek/deepseek-v4.1-flash` exists on two providers: the caller's wins.
+	assert.equal(providerOf("deepseek/deepseek-v4.1-flash", known, "commandcode"), "commandcode");
+	assert.equal(providerOf("deepseek/deepseek-v4.1-flash", known, "deepseek"), "deepseek");
+	// Unambiguous ids resolve to their only provider.
+	assert.equal(providerOf("claude-fable-5", known, "deepseek"), "commandcode");
+	assert.equal(providerOf("nope", known), undefined);
+
+	const inherited = { provider: "commandcode", id: "deepseek/deepseek-v4.1-flash" };
+	assert.deepEqual(
+		resolveModelChoice({ requested: { model: "claude-fable-5" }, inherited, known, inherit: true }),
+		{ provider: "commandcode", id: "claude-fable-5" },
+	);
+	assert.deepEqual(
+		resolveModelChoice({ agent: { model: "deepseek/deepseek-v4.1-flash" }, inherited, known, inherit: true }),
+		inherited,
+	);
+	assert.deepEqual(resolveModelChoice({ inherited, known, inherit: true }), inherited);
+	assert.equal(resolveModelChoice({ inherited, known, inherit: false }), undefined);
+	// An explicit provider is never second-guessed.
+	assert.deepEqual(
+		resolveModelChoice({ requested: { model: "x", provider: "openrouter" }, inherited, known, inherit: true }),
+		{ provider: "openrouter", id: "x" },
+	);
+	assert.equal(formatModel(inherited), "(commandcode) deepseek/deepseek-v4.1-flash");
+	assert.equal(formatModel({ id: "gpt-5" }), "gpt-5");
+	assert.equal(formatModel(undefined), "default");
+});
+
+await test("an unavailable model falls back to the coordinator's model", async () => {
+	const inherited = { provider: "commandcode", id: "deepseek/deepseek-v4.1-flash" };
+	const available = new Set(["(commandcode) deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4-pro"]);
+	const sees = async (model) => available.has(formatModel(model));
+
+	// The requested model is there: use it, no note.
+	const direct = await pickAvailableModel({ requested: inherited, inherited, sees });
+	assert.deepEqual(direct, { model: inherited });
+
+	// Not there: fall back to the coordinator's model and say so.
+	const other = { provider: "deepseek", id: "deepseek/deepseek-v4-pro" };
+	const fallback = await pickAvailableModel({
+		requested: { provider: "commandcode", id: "no-such-model" },
+		inherited,
+		sees,
+	});
+	assert.deepEqual(fallback.model, inherited);
+	assert.match(fallback.note, /no-such-model/);
+	assert.match(fallback.note, /coordinator model \(commandcode\) deepseek\/deepseek-v4\.1-flash/);
+
+	// Neither is available: keep the request and warn instead of pretending.
+	const blind = await pickAvailableModel({
+		requested: { provider: "ghost", id: "ghost-1" },
+		sees: async () => false,
+	});
+	assert.deepEqual(blind.model, { provider: "ghost", id: "ghost-1" });
+	assert.match(blind.note, /nearest match/);
+
+	// inheritModel off: nothing requested means nothing to pass.
+	assert.deepEqual(await pickAvailableModel({ sees }), {});
+});
+
+await test("provider extensions are discovered from installed packages", () => {
+	const home = mkdtempSync(join(tmpdir(), "orchestra-providers-"));
+	const agentDir = join(home, "agent");
+	const pkg = join(agentDir, "npm", "node_modules", "pi-demo-provider");
+	mkdirSync(join(pkg, "src"), { recursive: true });
+	writeFileSync(
+		join(pkg, "package.json"),
+		JSON.stringify({ name: "pi-demo-provider", pi: { extensions: ["./index.ts"] } }),
+	);
+	writeFileSync(join(pkg, "index.ts"), "export default function (pi) { pi.registerProvider('demoprov', {}); }\n");
+	writeFileSync(join(pkg, "src", "unrelated.ts"), "export const x = 1;\n");
+	mkdirSync(agentDir, { recursive: true });
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: ["npm:pi-demo-provider"] }));
+
+	const unrelated = join(agentDir, "npm", "node_modules", "pi-chat");
+	mkdirSync(unrelated, { recursive: true });
+	writeFileSync(join(unrelated, "package.json"), JSON.stringify({ name: "pi-chat", pi: { extensions: ["./index.ts"] } }));
+	writeFileSync(join(unrelated, "index.ts"), "// mentions demoprov in a comment only, no registration\n");
+
+	const projectDir = join(home, "project");
+	mkdirSync(projectDir, { recursive: true });
+
+	assert.deepEqual(
+		installedPackages(projectDir, agentDir).map((entry) => entry.name),
+		["npm:pi-demo-provider"],
+	);
+	assert.deepEqual(providerExtensions("demoprov", projectDir, agentDir), [join(pkg, "index.ts")]);
+	assert.deepEqual(providerExtensions("otherprov", projectDir, agentDir), []);
+	assert.equal(mentionsProvider(join(pkg, "index.ts"), "demoprov"), true);
+	assert.equal(mentionsProvider(join(pkg, "index.ts"), "demoprovx"), false);
+	assert.equal(mentionsProvider(join(unrelated, "index.ts"), "demoprov"), false);
+	// An explicit config entry resolves through the same package.
+	assert.deepEqual(resolveExtensions(["pi-demo-provider"], projectDir, agentDir), [join(pkg, "index.ts")]);
+	assert.deepEqual(probeArgs({ isolated: true, extensions: ["/x.ts"] }), ["--no-extensions", "-e", "/x.ts"]);
+	assert.deepEqual(probeArgs({ isolated: false, extensions: [] }), []);
+	rmSync(home, { recursive: true, force: true });
+});
+
+await test("model list output is parsed strictly", () => {
+	const stdout = [
+		"provider     model                                    context  max-out  thinking  images",
+		"commandcode  deepseek/deepseek-v4.1-flash             1M       65.5K    yes       yes",
+		"commandcode  deepseek/deepseek-v4.1-flash-fast        1M       65.5K    yes       yes",
+	].join("\n");
+	const rows = parseModelList(stdout);
+	assert.deepEqual(rows[0], { provider: "commandcode", id: "deepseek/deepseek-v4.1-flash" });
+	assert.equal(rows.length, 2);
+	// The header row is not a model.
+	assert.ok(!rows.some((row) => row.provider === "provider"));
+	assert.deepEqual(parseModelList(""), []);
 });
 
 await test("worker invocation resolves to a runnable command", () => {

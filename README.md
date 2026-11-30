@@ -153,6 +153,7 @@ Merged from JSON files (project wins over global):
   "workerIsolation": true,
   "widgetMaxLines": 8,
   "widgetShowSettled": false,
+  "providerExtensions": [],
   "sessionMode": "no-session",
   "agents": {
     "reviewer": { "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": ["read", "grep", "ls"] }
@@ -165,6 +166,7 @@ Merged from JSON files (project wins over global):
 | `maxConcurrency` | `4` | Maximum simultaneously running workers. |
 | `defaultAgent` | `"worker"` | Agent used when a dispatch names none. |
 | `inheritModel` | `true` | Workers inherit the coordinator's model when the agent names none. |
+| `providerExtensions` | `[]` | Extra extension files (or `npm:`/`git:` specs) an isolated worker should load, typically a provider package. Usually discovered automatically. |
 | `timeoutMs` | `900000` | Hard limit per worker; it is stopped (and marked `timeout`) after this. |
 | `keepOpen` | `true` | Keep a settled worker's process alive so `orchestra_send` can talk to it. Set `false` to reap on settle. |
 | `notifyOnSettle` | `true` | Wake the coordinator when a worker settles or asks a question. |
@@ -176,10 +178,29 @@ Merged from JSON files (project wins over global):
 | `widgetShowSettled` | `false` | Show settled rows instead of collapsing them into a counter. |
 | `agents` | `{}` | Per-agent overrides of model/thinking/tools. |
 
-Model ids use pi's own `defaultModel` form (`deepseek/deepseek-v4.1-flash`). Under
-`workerIsolation` prefer the bare id over `provider/id`: isolated workers do not load
-provider extensions, so an id that several providers expose is ambiguous only when those
-extra providers are loaded.
+### Which model does a worker run?
+
+A worker gets an explicit `{provider, id}` pair, never a bare slash id: pi reads
+`provider/id` from `--model`, so `--model deepseek/deepseek-v4.1-flash` looks for
+`deepseek-v4.1-flash` *on the `deepseek` provider* and quietly lands on a different
+model.
+
+1. `provider`/`model` given to `worker_start`, else
+2. the agent's frontmatter (`provider:`, `model:`) or its `agents.<name>` override, else
+3. the coordinator's model (`inheritModel`).
+
+The provider is resolved from the model id against the coordinator's catalogue
+(preferring the coordinator's own provider when an id exists on several). Because
+`workerIsolation` starts the worker with `--no-extensions`, provider *extensions* have to
+be loaded explicitly: orchestration finds the installed package that registers that
+provider (from your pi `packages`) and passes it with `-e`. Nothing extra needs to be
+installed or configured — `providerExtensions` exists for the cases discovery cannot see.
+
+Before spawning, a throwaway `pi … --list-models <provider>/<id>` confirms the worker
+really has that model. If it does not, the worker falls back to the **coordinator's**
+model and `modelNote` says so; if that is unavailable too, the dispatch is marked with a
+warning instead of silently running something else. `worker_start`, `worker_show`,
+`worker_read` and the browser all print `(provider) model`.
 
 ## Agents
 
@@ -191,6 +212,7 @@ name: reviewer
 description: Read-only code review
 tools: read, grep, find, ls, bash
 model: deepseek/deepseek-v4.1-flash
+provider: commandcode
 thinking: high
 ---
 You review code and report findings ordered by severity. You do not edit files.

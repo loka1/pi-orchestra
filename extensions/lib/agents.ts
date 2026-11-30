@@ -8,7 +8,8 @@
  *   name: worker
  *   description: General purpose implementation agent
  *   tools: read, grep, find, ls, bash, edit, write
- *   model: anthropic/claude-sonnet-4-5
+ *   model: claude-sonnet-4-5
+ *   provider: anthropic
  *   thinking: medium
  *   ---
  *   System prompt...
@@ -26,6 +27,7 @@ export interface AgentConfig {
 	systemPrompt: string;
 	tools?: string[];
 	model?: string;
+	provider?: string;
 	thinking?: string;
 	path: string;
 	source: "user" | "project";
@@ -76,6 +78,7 @@ function readAgentsIn(dir: string, source: "user" | "project"): AgentConfig[] {
 			systemPrompt: body.trim(),
 			tools: tools.length > 0 ? tools : undefined,
 			model: frontmatter.model?.trim() || undefined,
+			provider: frontmatter.provider?.trim() || undefined,
 			thinking: frontmatter.thinking?.trim() || undefined,
 			path: filePath,
 			source,
