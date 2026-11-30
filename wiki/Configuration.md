@@ -17,7 +17,7 @@ file is ignored as a whole, so a typo never stops pi from starting.
   "inheritModel": true,
   "timeoutMs": 900000,
   "timeoutMode": "total",
-  "keepOpen": true,
+  "keepOpen": false,
   "notifyOnSettle": true,
   "workerIsolation": true,
   "widgetMaxLines": 8,
@@ -34,7 +34,7 @@ file is ignored as a whole, so a typo never stops pi from starting.
   "retries": 0,
   "retryBackoffMs": 2000,
   "agents": {
-    "reviewer": { "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": ["read", "grep", "ls"] }
+    "reviewer": { "model": "claude-sonnet-4-5", "thinking": "high", "tools": ["read", "grep", "ls"] }
   }
 }
 ```
@@ -94,7 +94,7 @@ Resolution order for a worker's model:
 `thinking` resolves the same way through `--thinking`.
 
 Use the same model string pi stores in `defaultModel` (for example
-`deepseek/deepseek-v4.1-flash`). A worker receives `--provider <name> --model <id>`, so
+`claude-sonnet-4-5`). A worker receives `--provider <name> --model <id>`, so
 add `provider:` next to `model:` when the same id exists on several providers; otherwise
 the provider is taken from the coordinator's catalogue. With `workerIsolation: true` the worker does not load
 provider extensions, so a bare model id resolves to the first configured provider that

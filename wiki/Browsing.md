@@ -49,7 +49,7 @@ combined with free text:
 | Term | Matches |
 | --- | --- |
 | `status:failed` | substring of the status (`status:run` finds running) |
-| `agent:reviewer`, `model:commandcode` | agent / model string |
+| `agent:reviewer`, `model:sonnet` | agent / model string |
 | `kind:worker` | exact kind: task, worker or run |
 | `run:ab12`, `id:9c4e`, `task:port` | run id, any id, task title |
 | `cost:>0.1`, `turns:>=8` | numeric comparisons on spend and turns |

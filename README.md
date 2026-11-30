@@ -249,7 +249,7 @@ that worker's conversation:
 ```text
 ⤷ joined 9c4e7a10bd · worker · running
 ● running 3m · 4 turns · 12 tools · $0.07 of $2.00
-commandcode/deepseek-v4.1-flash · live
+anthropic/claude-sonnet-4-5 · live
 
 ▶ you
   Port the JSONL backend, keep the header format.
@@ -481,7 +481,7 @@ Merged from JSON files (project wins over global):
   "inheritModel": true,
   "timeoutMs": 900000,
   "timeoutMode": "total",
-  "keepOpen": true,
+  "keepOpen": false,
   "notifyOnSettle": true,
   "workerIsolation": true,
   "widgetMaxLines": 8,
@@ -532,10 +532,10 @@ Merged from JSON files (project wins over global):
 
 ### Which model does a worker run?
 
-A worker gets an explicit `{provider, id}` pair, never a bare slash id: pi reads
-`provider/id` from `--model`, so `--model deepseek/deepseek-v4.1-flash` looks for
-`deepseek-v4.1-flash` *on the `deepseek` provider* and quietly lands on a different
-model.
+A worker gets an explicit `{provider, id}` pair, never a bare slash id: pi splits
+`provider/id` out of `--model`, so a model whose real id is `acme/fast-1` has to be
+passed as `--provider acme --model acme/fast-1`, otherwise pi looks for `fast-1` on
+the `acme` provider and quietly lands on a different model.
 
 1. `provider`/`model` given to `worker_start`, else
 2. the agent's frontmatter (`provider:`, `model:`) or its `agents.<name>` override, else

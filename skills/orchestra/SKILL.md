@@ -71,7 +71,7 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
   "budgetAction": "stop",
   "retries": 0,
   "retryBackoffMs": 2000,
-  "agents": { "reviewer": { "provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": "read,grep,ls,bash" } }
+  "agents": { "reviewer": { "provider": "anthropic", "model": "claude-sonnet-4-5", "thinking": "high", "tools": "read,grep,ls,bash" } }
 }
 ```
 

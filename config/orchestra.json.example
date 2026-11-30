@@ -21,14 +21,12 @@
   "retryBackoffMs": 5000,
   "agents": {
     "reviewer": {
-      "provider": "commandcode",
-      "model": "deepseek/deepseek-v4.1-flash",
+      "model": "claude-sonnet-4-5",
       "thinking": "high",
       "tools": ["read", "grep", "find", "ls", "bash"]
     },
     "scout": {
-      "provider": "commandcode",
-      "model": "deepseek/deepseek-v4.1-flash",
+      "model": "claude-haiku-4-5",
       "tools": ["read", "grep", "find", "ls"]
     }
   }
