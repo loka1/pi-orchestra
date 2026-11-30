@@ -18,6 +18,7 @@ export type DispatchStatus =
 	| "stopped"
 	| "failed"
 	| "timeout"
+	| "orphaned" // the process is still alive, but it belongs to a previous coordinator
 	| "lost"; // state says running, but the process is gone (older session)
 
 export interface Run {

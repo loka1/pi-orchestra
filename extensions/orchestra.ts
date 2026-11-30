@@ -28,8 +28,8 @@ import { fileURLToPath } from "node:url";
 
 import { type AgentScope, discoverAgents, findAgent } from "./lib/agents.ts";
 import { type OrchestraConfig, DEFAULT_CONFIG, loadConfig, resolveStateDir } from "./lib/config.ts";
-import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, activeRun, archiveRuns, pruneStore, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, newId,
-	setTaskDeps, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
+import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, activeRun, archiveRuns, pidAlive, pruneStore, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, killPid, listDispatches, listTasks, loadState, newId,
+	reconcileOrphans, setTaskDeps, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
 import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
 import { metricsJsonl, metricsTable, regressionLine, runMetrics } from "./lib/metrics.ts";
@@ -204,6 +204,8 @@ interface Runtime {
 	budgetTimers: Map<string, NodeJS.Timeout[]>;
 	stallTimer?: NodeJS.Timeout;
 	stalled: Set<string>;
+	/** Dispatches whose process outlived a previous coordinator session. */
+	orphans: string[];
 	lastWidget?: string;
 	watchId?: string;
 	widgetMounted?: boolean;
@@ -233,6 +235,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		finalized: new Set(),
 		budgetTimers: new Map(),
 		stalled: new Set(),
+		orphans: [],
 		uiDirty: true,
 		agentScope: "both",
 	};
@@ -247,25 +250,51 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		markInterruptedDispatches();
 		runtime.ready = true;
 		startTimers();
+		if (runtime.orphans.length > 0) {
+			const ids = runtime.orphans.map(shortId).join(", ");
+			notify(
+				cwd ? (lastCtx ?? ({} as ExtensionContext)) : ({} as ExtensionContext),
+				`${runtime.orphans.length} worker(s) from a previous session are still running (${ids}). /orchestra stop <id> kills the process; /orchestra resume <id> continues its work.`,
+				"warning",
+			);
+		}
 		return runtime;
 	}
 
 	/** Dispatches left "running" by a previous coordinator process cannot be reached any more. */
 	function markInterruptedDispatches(): void {
-		let changed = false;
-		for (const dispatch of Object.values(runtime.state.dispatches)) {
-			if (isTerminalStatus(dispatch.status)) continue;
-			if (runtime.workers.has(dispatch.id)) continue;
-			dispatch.status = "lost";
-			dispatch.endedAt = nowIso();
-			dispatch.error = "Coordinator restarted; this worker's process is not attached to the current session.";
-			if (dispatch.taskId && runtime.state.tasks[dispatch.taskId]?.status === "running") {
+		const detached = Object.values(runtime.state.dispatches).filter(
+			(dispatch: Dispatch) => !isTerminalStatus(dispatch.status) && !runtime.workers.has(dispatch.id),
+		);
+		const { orphaned, lost } = reconcileOrphans(runtime.state);
+		runtime.orphans = [];
+		let changed = detached.length > 0;
+		if (orphaned.length > 0) {
+			runtime.orphans = orphaned;
+			// Nothing to attach to, so the task is not "running" in this session any more.
+			for (const id of orphaned) {
+				const dispatch = runtime.state.dispatches[id];
+				if (!dispatch?.taskId) continue;
 				const task = runtime.state.tasks[dispatch.taskId];
-				task.status = "failed";
-				task.error = "Worker lost after coordinator restart.";
-				task.updatedAt = nowIso();
+				if (task && task.status === "running") {
+					task.status = "pending";
+					task.dispatchId = undefined;
+					task.error = `Worker ${dispatch.id} is orphaned (pid ${dispatch.pid ?? "?"}).`;
+					task.updatedAt = nowIso();
+				}
 			}
-			changed = true;
+		}
+		if (lost.length > 0) {
+			for (const id of lost) {
+				const dispatch = runtime.state.dispatches[id];
+				if (!dispatch?.taskId) continue;
+				const task = runtime.state.tasks[dispatch.taskId];
+				if (task && task.status === "running") {
+					task.status = "failed";
+					task.error = "Worker lost after coordinator restart.";
+					task.updatedAt = nowIso();
+				}
+			}
 		}
 		// The dispatch is authoritative: a task must not keep a "failed" glyph after its
 		// worker settled, nor stay "running" after its worker timed out or was stopped.
@@ -1400,6 +1429,10 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				case "worker_stop": {
 					const dispatch = requireDispatch(params.dispatch);
 					const worker = runtime.workers.get(dispatch.id);
+					if (!worker && dispatch.pid && pidAlive(dispatch.pid)) {
+						killPid(dispatch.pid, "SIGTERM");
+						dispatch.error = `Sent SIGTERM to orphaned process ${dispatch.pid}.`;
+					}
 					dispatch.status = "stopped";
 					dispatch.stopReason ??= "user";
 					dispatch.stopNote ??= "Stopped by the coordinator.";
@@ -2307,13 +2340,15 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					return;
 				}
 				case "diff": {
-					const dispatch = requireDispatch(params.dispatch);
-					const base = dispatch.baseCommit;
-					const summary = gitDiff(ctx.cwd, base, { maxLines: params.tailLines ?? 600 });
-					return textResult(
-						diffReport(summary, `dispatch ${dispatch.id} (${dispatch.agent}, ${dispatch.status})`),
-						{ dispatchId: dispatch.id, baseCommit: base, files: summary?.files ?? [] },
-					);
+					const target = arg.trim();
+					if (!target) {
+						notify(ctx, "Usage: /orchestra diff <dispatch id>", "error");
+						return;
+					}
+					const dispatch = requireDispatch(target);
+					const summary = gitDiff(ctx.cwd, dispatch.baseCommit);
+					notify(ctx, diffReport(summary, `dispatch ${dispatch.id} (${dispatch.agent}, ${dispatch.status})`));
+					return;
 				}
 
 				case "prune": {

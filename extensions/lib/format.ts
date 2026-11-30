@@ -87,6 +87,7 @@ const GLYPHS: Record<string, string> = {
 	blocked: "⊘",
 	active: "●",
 	stalled: "⚠",
+	orphaned: "⚡",
 	abandoned: "◼",
 };
 
@@ -101,6 +102,7 @@ const PRIORITY: Record<string, number> = {
 	starting: 2,
 	timeout: 3,
 	failed: 4,
+	orphaned: 4.5,
 	lost: 5,
 	ready: 6,
 	pending: 7,
@@ -122,6 +124,8 @@ export function statusLabel(status: string, since?: string): string {
 			return since ? `${status} ${age(since)}` : status;
 		case "timeout":
 			return since ? `timeout ${age(since)}` : "timeout";
+		case "orphaned":
+			return "orphaned";
 		case "stalled":
 			return since ? `stalled ${age(since)}` : "stalled";
 		default:
@@ -160,6 +164,8 @@ export function statusLine(state: OrchestraState, run?: Run): string {
 	if (questions) parts.push(`${questions} question${questions === 1 ? "" : "s"}`);
 	if (ready) parts.push(`${ready} ready`);
 	if (stalled) parts.push(`${stalled} stalled`);
+	const orphans = dispatches.filter((dispatch) => dispatch.status === "orphaned").length;
+	if (orphans) parts.push(`${orphans} orphaned`);
 	if (timeout) parts.push(`${timeout} timeout`);
 	if (failed) parts.push(`${failed} failed`);
 	if (done) parts.push(`${done} done`);

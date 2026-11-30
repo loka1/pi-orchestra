@@ -331,7 +331,58 @@ export function totalUsage(state: OrchestraState, runId?: string) {
 }
 
 export function isTerminalStatus(status: DispatchStatus): boolean {
-	return status !== "starting" && status !== "running" && status !== "question";
+	return status !== "starting" && status !== "running" && status !== "question" && status !== "orphaned";
+}
+
+/** True when the pid belongs to a live process we can still signal. */
+export function pidAlive(pid: number | undefined): boolean {
+	if (!pid || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		// EPERM means the process exists but belongs to someone else.
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
+ * Classify dispatches that a previous coordinator left non-terminal: a live pid
+ * becomes `orphaned` (stoppable, resumable), a dead one `lost`.
+ */
+export function reconcileOrphans(
+	state: OrchestraState,
+	options: { isAlive?: (pid: number | undefined) => boolean } = {},
+): { orphaned: string[]; lost: string[] } {
+	const alive = options.isAlive ?? pidAlive;
+	const result: { orphaned: string[]; lost: string[] } = { orphaned: [], lost: [] };
+	for (const dispatch of Object.values(state.dispatches)) {
+		if (isTerminalStatus(dispatch.status)) continue;
+		if (alive(dispatch.pid)) {
+			dispatch.status = "orphaned";
+			dispatch.error = `Process ${dispatch.pid} is still running, but it belongs to a previous coordinator session. Stop it with worker_stop (SIGTERM) or resume the work with worker_resume.`;
+			dispatch.stalledAt = undefined;
+			dispatch.lastEventAt = dispatch.lastEventAt ?? dispatch.startedAt;
+			result.orphaned.push(dispatch.id);
+		} else {
+			dispatch.status = "lost";
+			dispatch.endedAt = nowIso();
+			dispatch.error = "Coordinator restarted; the worker process is gone.";
+			result.lost.push(dispatch.id);
+		}
+	}
+	return result;
+}
+
+/** Signal a pid, politely first. Returns true when a signal was delivered. */
+export function killPid(pid: number | undefined, signal: NodeJS.Signals = "SIGTERM"): boolean {
+	if (!pid || pid <= 0) return false;
+	try {
+		process.kill(pid, signal);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 

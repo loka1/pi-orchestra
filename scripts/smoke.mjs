@@ -25,8 +25,12 @@ import {
 	newId,
 	assertNoCycle,
 	cyclicTasks,
+	killPid,
+	pidAlive,
 	pruneStore,
+	reconcileOrphans,
 	findDependencyCycle,
+	isTerminalStatus,
 	refreshTaskReadiness,
 	saveState,
 	setTaskDeps,
@@ -583,6 +587,35 @@ await test("templates parse into a run and ordered tasks", () => {
 	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
 	assert.equal(findTemplate(cwd, "missing"), undefined);
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("orphaned workers are separated from lost ones", () => {
+	const state = emptyState();
+	const run = createRun(state, { name: "restart" });
+	const alive = createDispatch(state, { runId: run.id, agent: "worker", spec: "x", keepOpen: false });
+	const dead = createDispatch(state, { runId: run.id, agent: "worker", spec: "x", keepOpen: false });
+	alive.pid = 4242;
+	alive.status = "running";
+	dead.pid = 4343;
+	dead.status = "running";
+	const done = createDispatch(state, { runId: run.id, agent: "worker", spec: "x", keepOpen: false });
+	done.status = "settled";
+
+	const result = reconcileOrphans(state, { isAlive: (pid) => pid === 4242 });
+	assert.deepEqual(result.orphaned, [alive.id]);
+	assert.deepEqual(result.lost, [dead.id]);
+	assert.equal(state.dispatches[alive.id]?.status, "orphaned");
+	assert.match(state.dispatches[alive.id]?.error ?? "", /still running/);
+	assert.equal(state.dispatches[dead.id]?.status, "lost");
+	assert.equal(state.dispatches[done.id]?.status, "settled", "terminal dispatches are untouched");
+	assert.equal(isTerminalStatus("orphaned"), false, "an orphan still holds a process");
+
+	// pid helpers behave like the real thing.
+	assert.equal(pidAlive(process.pid), true);
+	assert.equal(pidAlive(0), false);
+	assert.equal(pidAlive(undefined), false);
+	assert.equal(killPid(undefined), false);
+	assert.equal(killPid(999_999), false);
 });
 
 await test("git diff shows what a worker changed since its base commit", () => {
