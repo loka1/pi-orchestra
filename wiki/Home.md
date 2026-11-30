@@ -6,6 +6,7 @@
 - **Wake-ups, not polling** — a settled worker reports back to the coordinator; `orchestra_wait` blocks and returns early on questions.
 - **Questions and gates** — a worker can ask; the coordinator answers and the worker continues.
 - **Durable and local** — one JSON state file and one JSONL log per worker under `.pi/orchestra/`.
+- **Browsable** — a compact widget plus `/orchestra browse`, a searchable list of tasks, workers and runs with detail, message, stop and follow actions.
 
 ## Quick links
 
@@ -18,4 +19,5 @@
 - [[Installation]]
 - [[Configuration]]
 - [[Commands]]
+- [[Browsing]]
 - [[Workers]]

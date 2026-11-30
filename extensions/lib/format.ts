@@ -1,10 +1,24 @@
 /**
- * Pure formatting helpers: status bar text, widget lines, wake-up messages.
- * No pi imports, so these can be exercised by `node scripts/smoke.mjs`.
+ * Pure formatting helpers: status bar text, widget rows, browse items, tables.
+ *
+ * No pi imports, so `node scripts/smoke.mjs` exercises all of this directly.
+ * Anything width-specific (truncateToWidth) is left to the UI layer: these
+ * helpers build short, prioritised rows and the render callback fits them.
  */
 
-import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, isLiveStatus } from "./types.ts";
+import {
+	type Dispatch,
+	type Gate,
+	type OrchestraState,
+	type Run,
+	type Task,
+	isLiveStatus,
+} from "./types.ts";
 import { listDispatches, listTasks, totalUsage } from "./state.ts";
+
+// ---------------------------------------------------------------------------
+// numbers
+// ---------------------------------------------------------------------------
 
 export function formatTokens(count: number): string {
 	if (!count) return "0";
@@ -19,107 +33,411 @@ export function formatCost(cost: number): string {
 	return cost < 0.01 ? `$${cost.toFixed(4)}` : `$${cost.toFixed(2)}`;
 }
 
-export function dispatchGlyph(dispatch: Dispatch): string {
-	switch (dispatch.status) {
-		case "starting":
-			return "◌";
-		case "running":
-			return "●";
-		case "question":
-			return "?";
-		case "settled":
-			return "✓";
-		case "stopped":
-			return "◼";
-		case "timeout":
-			return "⏱";
-		case "failed":
-			return "✗";
-		case "lost":
-			return "☠";
-		default:
-			return "·";
-	}
-}
-
-export function taskGlyph(task: Task): string {
-	switch (task.status) {
-		case "pending":
-			return "·";
-		case "ready":
-			return "◌";
-		case "running":
-			return "●";
-		case "done":
-			return "✓";
-		case "failed":
-			return "✗";
-		case "blocked":
-			return "⊘";
-		default:
-			return "·";
-	}
-}
-
-export function liveDispatches(state: OrchestraState, runId?: string): Dispatch[] {
-	return listDispatches(state, runId).filter((dispatch) => isLiveStatus(dispatch.status));
-}
-
-export function statusLine(state: OrchestraState, run?: Run): string {
-	const dispatches = listDispatches(state, run?.id);
-	const running = dispatches.filter((d) => d.status === "running" || d.status === "starting").length;
-	const questions = dispatches.filter((d) => d.status === "question").length;
-	const settled = dispatches.filter((d) => d.status === "settled").length;
-	const failed = dispatches.filter((d) => d.status === "failed" || d.status === "timeout").length;
-
-	const parts = [`orchestra: ${running} running`];
-	if (questions) parts.push(`${questions} question${questions === 1 ? "" : "s"}`);
-	if (settled) parts.push(`${settled} settled`);
-	if (failed) parts.push(`${failed} failed`);
-	return parts.join(" · ");
-}
-
-export function widgetLines(state: OrchestraState, run?: Run): string[] {
-	const tasks = listTasks(state, run?.id);
-	const dispatches = listDispatches(state, run?.id);
-	if (tasks.length === 0 && dispatches.length === 0) return [];
-
-	const lines: string[] = [];
-	if (run) lines.push(`${run.name}  (${run.id})`);
-
-	for (const task of tasks) {
-		const dispatch = task.dispatchId ? state.dispatches[task.dispatchId] : undefined;
-		const suffix = dispatch ? ` [${dispatch.id.slice(-10)} ${dispatch.status}]` : "";
-		lines.push(`${taskGlyph(task)} ${task.title}${suffix}`);
-	}
-
-	const orphanDispatches = dispatches.filter((d) => !d.taskId || !state.tasks[d.taskId]);
-	for (const dispatch of orphanDispatches) {
-		lines.push(`${dispatchGlyph(dispatch)} ${dispatch.id.slice(-10)} ${dispatch.agent} ${dispatch.status}`);
-	}
-
-	const usage = totalUsage(state, run?.id);
-	if (usage.turns || usage.toolCalls) {
-		lines.push(
-			`${usage.turns} turns · ${usage.toolCalls} tools · ↑${formatTokens(usage.input)} ↓${formatTokens(
-				usage.output,
-			)} · ${formatCost(usage.cost)}`,
-		);
-	}
-	return lines;
+/** "3m", "2h", "4d" — how long something has been running or has been done. */
+export function age(iso: string | undefined, now = Date.now()): string {
+	if (!iso) return "";
+	const started = Date.parse(iso);
+	if (Number.isNaN(started)) return "";
+	const seconds = Math.max(0, Math.round((now - started) / 1000));
+	if (seconds < 60) return `${seconds}s`;
+	if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
+	if (seconds < 86_400) return `${Math.round(seconds / 3600)}h`;
+	return `${Math.round(seconds / 86_400)}d`;
 }
 
 export function shortId(id: string): string {
 	return id.length > 14 ? id.slice(-10) : id;
 }
 
+// ---------------------------------------------------------------------------
+// status: dispatch wins over task
+// ---------------------------------------------------------------------------
+
+export type EffectiveStatus = string;
+
+export interface Effective {
+	status: EffectiveStatus;
+	dispatch?: Dispatch;
+}
+
+/**
+ * A dispatch is authoritative while it exists: a task whose worker settled must
+ * never render a failure glyph just because the task row was written first.
+ */
+export function effectiveTask(state: OrchestraState, task: Task): Effective {
+	const dispatch = task.dispatchId ? state.dispatches[task.dispatchId] : undefined;
+	if (!dispatch) return { status: task.status };
+	if (dispatch.status === "settled") return { status: "done", dispatch };
+	return { status: dispatch.status, dispatch };
+}
+
+const GLYPHS: Record<string, string> = {
+	question: "?",
+	running: "●",
+	starting: "◌",
+	ready: "◌",
+	pending: "·",
+	done: "✓",
+	settled: "✓",
+	stopped: "◼",
+	timeout: "⏱",
+	failed: "✗",
+	lost: "☠",
+	blocked: "⊘",
+	active: "●",
+	abandoned: "◼",
+};
+
+export function statusGlyph(status: string): string {
+	return GLYPHS[status] ?? "·";
+}
+
+/** Lower sorts first: things that need a human or are moving. */
+const PRIORITY: Record<string, number> = {
+	question: 0,
+	running: 1,
+	starting: 2,
+	timeout: 3,
+	failed: 4,
+	lost: 5,
+	ready: 6,
+	pending: 7,
+	blocked: 8,
+	stopped: 9,
+	done: 10,
+	settled: 10,
+};
+
+export function statusPriority(status: string): number {
+	return PRIORITY[status] ?? 20;
+}
+
+export function statusLabel(status: string, since?: string): string {
+	switch (status) {
+		case "running":
+		case "starting":
+		case "question":
+			return since ? `${status} ${age(since)}` : status;
+		case "timeout":
+			return since ? `timeout ${age(since)}` : "timeout";
+		default:
+			return status;
+	}
+}
+
+export function dispatchGlyph(dispatch: Dispatch): string {
+	return statusGlyph(dispatch.status);
+}
+
+export function taskGlyph(task: Task): string {
+	return statusGlyph(task.status);
+}
+
+export function liveDispatches(state: OrchestraState, runId?: string): Dispatch[] {
+	return listDispatches(state, runId).filter((dispatch) => isLiveStatus(dispatch.status));
+}
+
+// ---------------------------------------------------------------------------
+// status line
+// ---------------------------------------------------------------------------
+
+export function statusLine(state: OrchestraState, run?: Run): string {
+	const dispatches = listDispatches(state, run?.id);
+	const tasks = listTasks(state, run?.id);
+	const live = dispatches.filter((d) => d.status === "running" || d.status === "starting").length;
+	const questions = dispatches.filter((d) => d.status === "question").length;
+	const timeout = dispatches.filter((d) => d.status === "timeout").length;
+	const failed = dispatches.filter((d) => d.status === "failed").length;
+	const ready = tasks.filter((t) => effectiveTask(state, t).status === "ready").length;
+	const done = tasks.filter((t) => effectiveTask(state, t).status === "done").length;
+
+	const parts = [`orchestra: ${live} running`];
+	if (questions) parts.push(`${questions} question${questions === 1 ? "" : "s"}`);
+	if (ready) parts.push(`${ready} ready`);
+	if (timeout) parts.push(`${timeout} timeout`);
+	if (failed) parts.push(`${failed} failed`);
+	if (done) parts.push(`${done} done`);
+	return parts.join(" · ");
+}
+
+// ---------------------------------------------------------------------------
+// widget rows (the compact, always-on map)
+// ---------------------------------------------------------------------------
+
+export interface WidgetOptions {
+	maxLines?: number;
+	showSettled?: boolean;
+	titleWidth?: number;
+	now?: number;
+}
+
+interface Row {
+	priority: number;
+	created: string;
+	text: string;
+}
+
+export function widgetRows(state: OrchestraState, run?: Run, options: WidgetOptions = {}): string[] {
+	const maxLines = options.maxLines ?? 8;
+	const showSettled = options.showSettled ?? false;
+	const titleWidth = options.titleWidth ?? 72;
+	const now = options.now ?? Date.now();
+
+	const tasks = listTasks(state, run?.id);
+	const dispatches = listDispatches(state, run?.id);
+	if (tasks.length === 0 && dispatches.length === 0) return [];
+
+	const header: string[] = [];
+	if (run) {
+		const counts = `tasks ${tasks.length} · workers ${dispatches.length}`;
+		header.push(`${fit(run.name, 40)}  (${shortId(run.id)})  ${counts}`);
+	}
+
+	const rows: Row[] = [];
+	let settledCount = 0;
+	let timedOut = 0;
+
+	for (const task of tasks) {
+		const { status, dispatch } = effectiveTask(state, task);
+		if (status === "done" || status === "settled") {
+			settledCount += 1;
+			if (!showSettled) continue;
+		}
+		if (status === "timeout") timedOut += 1;
+		const since = dispatch?.startedAt ?? task.createdAt;
+		const label = statusLabel(status, since);
+		rows.push({
+			priority: statusPriority(status),
+			created: task.createdAt,
+			text: `${statusGlyph(status)} ${fit(label, 12).padEnd(12)} ${fit(task.title, titleWidth)}`,
+		});
+	}
+
+	for (const dispatch of dispatches) {
+		if (dispatch.taskId && state.tasks[dispatch.taskId]) continue;
+		if (dispatch.status === "settled") {
+			settledCount += 1;
+			if (!showSettled) continue;
+		}
+		if (dispatch.status === "timeout") timedOut += 1;
+		const label = statusLabel(dispatch.status, dispatch.startedAt);
+		rows.push({
+			priority: statusPriority(dispatch.status),
+			created: dispatch.startedAt,
+			text: `${dispatchGlyph(dispatch)} ${fit(label, 12).padEnd(12)} ${fit(
+				`${shortId(dispatch.id)} ${dispatch.agent}`,
+				titleWidth,
+			)}`,
+		});
+	}
+
+	rows.sort((a, b) => a.priority - b.priority || a.created.localeCompare(b.created));
+
+	const out = [...header];
+	const budget = Math.max(1, maxLines);
+	const visible = rows.slice(0, budget);
+	for (const row of visible) out.push(row.text);
+
+	const hidden = rows.length - visible.length;
+	const notes: string[] = [];
+	if (hidden > 0) notes.push(`+${hidden} more`);
+	if (settledCount > 0 && !showSettled) notes.push(`✓ ${settledCount} settled`);
+	if (timedOut > 0) notes.push(`⏱ ${timedOut} timed out`);
+	if (notes.length > 0) out.push(`… ${notes.join(" · ")} — /orchestra browse`);
+
+	const usage = totalUsage(state, run?.id);
+	if (usage.turns || usage.toolCalls) {
+		out.push(
+			`${usage.turns} turns · ${usage.toolCalls} tools · ↑${formatTokens(usage.input)} ↓${formatTokens(
+				usage.output,
+			)} · ${formatCost(usage.cost)}`,
+		);
+	}
+	void now;
+	return out;
+}
+
+function fit(text: string, width: number): string {
+	const flat = text.replace(/\s+/g, " ").trim();
+	if (flat.length <= width) return flat;
+	return `${flat.slice(0, Math.max(0, width - 1)).trimEnd()}…`;
+}
+
+// ---------------------------------------------------------------------------
+// browse items (interactive list + text tables)
+// ---------------------------------------------------------------------------
+
+export type BrowseScope = "tasks" | "workers" | "runs";
+
+export interface BrowseItem {
+	id: string;
+	kind: "task" | "worker" | "run";
+	glyph: string;
+	status: string;
+	title: string;
+	meta: string;
+	runId: string;
+	taskId?: string;
+	dispatchId?: string;
+	priority: number;
+	created: string;
+}
+
+/** AND over whitespace-separated tokens, case-insensitive substring match. */
+export function matchesQuery(query: string, haystack: Array<string | undefined>): boolean {
+	const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+	if (tokens.length === 0) return true;
+	const hay = haystack.filter(Boolean).join(" ").toLowerCase();
+	return tokens.every((token) => hay.includes(token));
+}
+
+export function browseItems(
+	state: OrchestraState,
+	run: Run | undefined,
+	scope: BrowseScope = "tasks",
+	query = "",
+): BrowseItem[] {
+	const items: BrowseItem[] = [];
+
+	if (scope === "tasks") {
+		for (const task of listTasks(state, run?.id)) {
+			const { status, dispatch } = effectiveTask(state, task);
+			const meta = [
+				dispatch ? `${shortId(dispatch.id)} · ${dispatch.agent}` : task.agent,
+				dispatch ? `${dispatch.usage.turns} turns · ${formatCost(dispatch.usage.cost)}` : undefined,
+				task.deps.length ? `after ${task.deps.map(shortId).join(", ")}` : undefined,
+			]
+				.filter(Boolean)
+				.join(" · ");
+			items.push({
+				id: task.id,
+				kind: "task",
+				glyph: statusGlyph(status),
+				status,
+				title: task.title,
+				meta,
+				runId: task.runId,
+				taskId: task.id,
+				dispatchId: dispatch?.id,
+				priority: statusPriority(status),
+				created: task.createdAt,
+			});
+		}
+	} else if (scope === "workers") {
+		for (const dispatch of listDispatches(state, run?.id)) {
+			const task = dispatch.taskId ? state.tasks[dispatch.taskId] : undefined;
+			items.push({
+				id: dispatch.id,
+				kind: "worker",
+				glyph: dispatchGlyph(dispatch),
+				status: dispatch.status,
+				title: task?.title ?? fit(dispatch.spec.split("\n")[0] ?? "", 80),
+				meta: [
+					dispatch.agent,
+					dispatch.model,
+					`${dispatch.usage.turns} turns · ${dispatch.usage.toolCalls} tools · ${formatCost(dispatch.usage.cost)}`,
+					age(dispatch.startedAt),
+				]
+					.filter(Boolean)
+					.join(" · "),
+				runId: dispatch.runId,
+				taskId: dispatch.taskId,
+				dispatchId: dispatch.id,
+				priority: statusPriority(dispatch.status),
+				created: dispatch.startedAt,
+			});
+		}
+	} else {
+		for (const item of Object.values(state.runs)) {
+			const tasks = listTasks(state, item.id);
+			const dispatches = listDispatches(state, item.id);
+			items.push({
+				id: item.id,
+				kind: "run",
+				glyph: item.id === state.activeRunId ? "●" : "·",
+				status: item.status,
+				title: item.name,
+				meta: `${tasks.length} tasks · ${dispatches.length} workers · ${age(item.createdAt)}`,
+				runId: item.id,
+				priority: item.id === state.activeRunId ? 0 : 1,
+				created: item.createdAt,
+			});
+		}
+	}
+
+	const filtered = items.filter((item) => matchesQuery(query, [item.title, item.id, item.meta, item.status]));
+	return filtered.sort((a, b) => a.priority - b.priority || a.created.localeCompare(b.created) || a.title.localeCompare(b.title));
+}
+
+// ---------------------------------------------------------------------------
+// tables with paging
+// ---------------------------------------------------------------------------
+
+export interface PageOptions {
+	limit?: number;
+	offset?: number;
+	filter?: string;
+}
+
+export function pageOf<T>(items: T[], options: PageOptions = {}): { rows: T[]; footer?: string; total: number } {
+	const limit = options.limit && options.limit > 0 ? Math.floor(options.limit) : 20;
+	const offset = options.offset && options.offset > 0 ? Math.floor(options.offset) : 0;
+	const rows = items.slice(offset, offset + limit);
+	const total = items.length;
+	if (total <= limit && offset === 0) return { rows, total };
+	const end = offset + rows.length;
+	const footer =
+		end < total
+			? `showing ${offset + 1}–${end} of ${total} — offset=${end} for the rest`
+			: `showing ${offset + 1}–${end} of ${total}`;
+	return { rows, footer, total };
+}
+
+export function tasksTable(state: OrchestraState, runId?: string, options: PageOptions = {}): string {
+	const all = browseItems(state, runId ? state.runs[runId] : undefined, "tasks", options.filter ?? "");
+	if (all.length === 0) return "No tasks in this run.";
+	const page = pageOf(all, options);
+	const lines = page.rows.map((item) => {
+		const deps = item.meta.includes("after") ? ` ${item.meta.slice(item.meta.indexOf("after"))}` : "";
+		const dispatch = item.dispatchId ? ` → ${shortId(item.dispatchId)}` : "";
+		return `${item.glyph} ${shortId(item.id)} ${item.status.padEnd(9)} ${item.title}${deps}${dispatch}`;
+	});
+	if (page.footer) lines.push(page.footer);
+	return lines.join("\n");
+}
+
+export function workersTable(state: OrchestraState, runId?: string, options: PageOptions = {}): string {
+	const all = browseItems(state, runId ? state.runs[runId] : undefined, "workers", options.filter ?? "");
+	if (all.length === 0) return "No workers in this run.";
+	const page = pageOf(all, options);
+	const header = "   id           agent      status    turns  tools  cost     task";
+	const lines = page.rows.map((item) => {
+		const dispatch = item.dispatchId ? state.dispatches[item.dispatchId] : undefined;
+		const usage = dispatch?.usage;
+		const id = shortId(item.id).padEnd(12);
+		const agent = (dispatch?.agent ?? "").padEnd(10);
+		const turns = String(usage?.turns ?? 0).padEnd(6);
+		const tools = String(usage?.toolCalls ?? 0).padEnd(6);
+		const cost = formatCost(usage?.cost ?? 0).padEnd(8);
+		return `${item.glyph} ${id} ${agent} ${item.status.padEnd(9)} ${turns} ${tools} ${cost} ${item.title}`;
+	});
+	if (page.footer) lines.push(page.footer);
+	return [header, ...lines].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// reports
+// ---------------------------------------------------------------------------
+
 export function dispatchReport(dispatch: Dispatch, task?: Task, body?: string): string {
 	const title = task?.title ?? dispatch.spec.split("\n")[0]?.slice(0, 80) ?? dispatch.agent;
 	const lines: string[] = [];
-	const glyph = dispatchGlyph(dispatch);
-	lines.push(`${glyph} Worker ${shortId(dispatch.id)} (${dispatch.agent}) settled — ${title}`);
-	if (dispatch.status === "timeout") lines.push(`Status: timeout after ${dispatch.usage.turns} turns.`);
+	lines.push(`${dispatchGlyph(dispatch)} Worker ${shortId(dispatch.id)} (${dispatch.agent}) — ${dispatch.status}`);
+	lines.push(`Task: ${title}`);
 	if (dispatch.error) lines.push(`Error: ${dispatch.error}`);
+	if (dispatch.status === "timeout") {
+		lines.push(`Timeout: stopped after ${age(dispatch.startedAt, Date.parse(dispatch.endedAt ?? new Date().toISOString()))}${dispatch.lastToolCall ? ` (last tool: ${dispatch.lastToolCall})` : ""}.`);
+	}
 
 	const usage = dispatch.usage;
 	lines.push(
@@ -141,11 +459,7 @@ export function dispatchReport(dispatch: Dispatch, task?: Task, body?: string): 
 }
 
 export function questionReport(gate: Gate): string {
-	const lines = [
-		`? Worker ${shortId(gate.dispatchId)} is blocked on a question`,
-		"",
-		gate.question,
-	];
+	const lines = [`? Worker ${shortId(gate.dispatchId)} is blocked on a question`, "", gate.question];
 	if (gate.options?.length) {
 		lines.push("", `Options: ${gate.options.join(" | ")}`);
 	}
@@ -153,45 +467,20 @@ export function questionReport(gate: Gate): string {
 	return lines.join("\n");
 }
 
-export function workersTable(state: OrchestraState, runId?: string): string {
-	const rows = listDispatches(state, runId);
-	if (rows.length === 0) return "No workers in this run.";
-	const header = "id           agent      status    turns  tools  cost     task";
-	const lines = rows.map((dispatch) => {
-		const task = dispatch.taskId ? state.tasks[dispatch.taskId] : undefined;
-		const id = shortId(dispatch.id).padEnd(12);
-		const status = dispatch.status.padEnd(9);
-		const turns = String(dispatch.usage.turns).padEnd(6);
-		const tools = String(dispatch.usage.toolCalls).padEnd(6);
-		const cost = formatCost(dispatch.usage.cost).padEnd(8);
-		return `${dispatchGlyph(dispatch)} ${id} ${dispatch.agent.padEnd(10)} ${status} ${turns} ${tools} ${cost} ${
-			task?.title ?? ""
-		}`;
-	});
-	return [header, ...lines].join("\n");
-}
-
-export function tasksTable(state: OrchestraState, runId?: string): string {
-	const rows = listTasks(state, runId);
-	if (rows.length === 0) return "No tasks in this run.";
-	return rows
-		.map((task) => {
-			const deps = task.deps.length ? ` deps:${task.deps.map(shortId).join(",")}` : "";
-			const dispatch = task.dispatchId ? ` → ${shortId(task.dispatchId)}` : "";
-			return `${taskGlyph(task)} ${shortId(task.id)} ${task.status.padEnd(8)} ${task.title}${deps}${dispatch}`;
-		})
-		.join("\n");
-}
-
 export function runSummary(state: OrchestraState, run: Run): string {
 	const tasks = listTasks(state, run.id);
 	const dispatches = listDispatches(state, run.id);
 	const usage = totalUsage(state, run.id);
 	const running = dispatches.filter((d) => isLiveStatus(d.status)).length;
+	const done = tasks.filter((t) => effectiveTask(state, t).status === "done").length;
+	const failed = tasks.filter((t) => {
+		const status = effectiveTask(state, t).status;
+		return status === "failed" || status === "timeout";
+	}).length;
 	return [
 		`run ${run.id} "${run.name}" — ${run.status}`,
 		run.goal ? `goal: ${run.goal}` : undefined,
-		`tasks: ${tasks.length} (${tasks.filter((t) => t.status === "done").length} done) · workers: ${dispatches.length} (${running} active)`,
+		`tasks: ${tasks.length} (${done} done, ${failed} failed) · workers: ${dispatches.length} (${running} active)`,
 		`usage: ${usage.turns} turns · ↑${formatTokens(usage.input)} ↓${formatTokens(usage.output)} · ${formatCost(usage.cost)}`,
 	]
 		.filter(Boolean)

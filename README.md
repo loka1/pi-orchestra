@@ -23,7 +23,7 @@ you (coordinator)                    worker (pi --mode rpc)
 - **Wake-ups instead of polling.** When a worker settles, the coordinator is woken with its report and usage. `orchestra_wait` blocks and returns early if a worker needs an answer.
 - **Questions and gates.** A worker calls `orchestra_ask`; the coordinator answers with `orchestra_answer`. The question shows up as a message, and a gate is recorded in state.
 - **Steering and follow-ups.** `orchestra_send` steers a running worker mid-task or hands a settled one new work.
-- **Live status.** Footer status plus a widget with the task graph and worker states, and `/orchestra` for status, logs, watching and stopping.
+- **Live status.** A compact, width-aware widget ordered by what needs you (questions → running → failed/timeout → ready → settled), plus `/orchestra browse`: a scrollable, searchable list of tasks, workers and runs with detail, message, stop and follow actions.
 - **Durable, local, private.** One JSON state file, one JSONL log per worker, all under `.pi/orchestra/` (git-ignored by the extension itself). Nothing leaves the machine except the model calls you already make.
 - **Isolated by default.** Workers start with `--no-extensions` plus this extension only: no MCP servers, no interactive permission gates, no recursion into more workers.
 
@@ -89,7 +89,11 @@ cat .pi/orchestra/logs/<dispatch id>.jsonl      # or: /orchestra watch <id>
 ## Commands
 
 ```text
-/orchestra                     status of the active run (tasks + workers + usage)
+/orchestra                     browse (interactive, TUI); status text elsewhere
+/orchestra browse [query]      browser pre-filtered with `query`
+/orchestra open <id>           detail of one task/worker/run (task + transcript)
+/orchestra find <query>        text search across tasks
+/orchestra status              summary of the active run (tasks + workers + usage)
 /orchestra tasks               task list with readiness and dispatch ids
 /orchestra workers             worker table: status, turns, tools, cost
 /orchestra read <id>           compact transcript of a worker (tool calls + replies)
@@ -99,6 +103,35 @@ cat .pi/orchestra/logs/<dispatch id>.jsonl      # or: /orchestra watch <id>
 /orchestra questions           pending questions/gates
 /orchestra config              state dir, config sources, effective config
 ```
+
+## Browsing
+
+A widget cannot take keyboard focus, so the interactive surface is `/orchestra`
+(or `/orchestra browse`), which opens a full-screen list in TUI mode. Print and
+RPC modes get the same content as text.
+
+| Key | Action |
+| --- | --- |
+| `↑` `↓` / `j` `k` | move |
+| `PgUp` `PgDn`, `home` `end` | page / jump |
+| `/` or `s`, then type | fuzzy search over title, id, agent, meta and status |
+| `esc` | clear the search, then close |
+| `tab` | switch scope: tasks → workers → runs |
+| `enter` | detail: metadata, report and transcript tail (scrollable) |
+| `m` | message the worker (opens the editor, prefilled empty) |
+| `x` | stop the worker (asks first) |
+| `f` | follow the worker in the widget |
+| `o` | make the highlighted run active |
+| `q` | close |
+
+Rows are sorted by urgency, so a worker waiting on a question is always the
+first thing on screen. Status comes from the dispatch whenever one exists: a
+task whose worker settled never shows a failure glyph, and a timeout keeps its
+`⏱ n m` marker.
+
+The always-on widget is deliberately small: it renders the top
+`widgetMaxLines` rows plus `+N more · /orchestra browse`, and collapses settled
+tasks into a counter unless `widgetShowSettled` is on.
 
 ## Configuration
 
@@ -118,6 +151,8 @@ Merged from JSON files (project wins over global):
   "keepOpen": true,
   "notifyOnSettle": true,
   "workerIsolation": true,
+  "widgetMaxLines": 8,
+  "widgetShowSettled": false,
   "sessionMode": "no-session",
   "agents": {
     "reviewer": { "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": ["read", "grep", "ls"] }
@@ -137,6 +172,8 @@ Merged from JSON files (project wins over global):
 | `sessionMode` | `"no-session"` | `"session"` keeps worker sessions on disk so they can be resumed with `pi --resume`. |
 | `workerCommand` | *(auto)* | Override the pi executable used for workers. |
 | `stateDir` | `.pi/orchestra` | Where state, logs and prompts live. |
+| `widgetMaxLines` | `8` | Rows in the always-on widget before `+N more` (hint row excluded). |
+| `widgetShowSettled` | `false` | Show settled rows instead of collapsing them into a counter. |
 | `agents` | `{}` | Per-agent overrides of model/thinking/tools. |
 
 Model ids use pi's own `defaultModel` form (`deepseek/deepseek-v4.1-flash`). Under

@@ -3,7 +3,11 @@
 The `/orchestra` command is for humans; the model uses the tools.
 
 ```text
-/orchestra                     status of the active run (summary, tasks, workers)
+/orchestra                     browse (TUI) / status text elsewhere — see Browsing
+/orchestra browse [query]      interactive list pre-filtered with `query`
+/orchestra open <id>           detail of one task/worker/run, with transcript tail
+/orchestra find <query>        text search across tasks
+/orchestra status              summary of the active run (tasks + workers)
 /orchestra tasks               task list with readiness and dispatch ids
 /orchestra workers             worker table: status, turns, tools, cost
 /orchestra read <id>           compact transcript of a worker
@@ -15,6 +19,11 @@ The `/orchestra` command is for humans; the model uses the tools.
 ```
 
 `<id>` may be a full dispatch id (`dispatch_ab12cd34ef`) or a unique suffix.
+
+`/orchestra browse` is the only surface that takes keyboard input: the widget
+above the editor is not focusable. Keys and behaviour are in
+[Browsing](Browsing). Print and RPC modes fall back to text so scripts and
+`pi -p` keep working.
 
 ## Tools
 
@@ -34,9 +43,11 @@ The `/orchestra` command is for humans; the model uses the tools.
 | `run_create` | `name`, `goal` | New run, becomes active. |
 | `run_list` / `run_use` | `runId` | List runs / switch the active one. |
 | `task_create` | `title`, `description?`, `agent?`, `deps?` | New task (`ready` when deps are done). |
-| `task_list` / `task_update` | `taskId`, `status` | Inspect / force a task status. |
+| `task_list` | `filter?`, `limit?`, `offset?` | Tasks, paged (default 20) with a `showing 1–20 of 24 — offset=20` footer. |
+| `task_update` | `taskId`, `status` | Force a task status. |
 | `worker_start` | `taskId` or `spec`, `agent?`, `model?`, `thinking?`, `tools?` | Spawns a worker, returns its dispatch id. |
-| `worker_list` / `worker_show` | `dispatch?`, `tailLines?` | Worker table / detailed view. |
+| `worker_list` | `filter?`, `limit?`, `offset?` | Worker table, paged like `task_list`. |
+| `worker_show` | `dispatch`, `tailLines?` | One worker: spec, usage, transcript. |
 | `worker_read` | `dispatch`, `tailLines?` | Compact transcript from the log. |
 | `worker_send` | `dispatch`, `spec` | Same as `orchestra_send`. |
 | `worker_stop` | `dispatch` | Abort + stop; its task returns to `pending`. |

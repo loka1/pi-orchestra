@@ -20,7 +20,7 @@
 
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -32,6 +32,7 @@ import { type Dispatch, type Gate, type OrchestraState, type Task, activeRun, cr
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
 import { readTranscript, transcriptText } from "./lib/log.ts";
 import {
+	browseItems,
 	dispatchGlyph,
 	dispatchReport,
 	formatCost,
@@ -42,9 +43,16 @@ import {
 	shortId,
 	statusLine,
 	tasksTable,
-	widgetLines,
+	widgetRows,
 	workersTable,
 } from "./lib/format.ts";
+import {
+	type BrowseResult,
+	type BrowseSession,
+	createBrowseComponent,
+	createDetailComponent,
+	detailTitle,
+} from "./ui/browse.ts";
 import { type PiInvocation, WorkerProcess, getPiInvocation } from "./lib/worker.ts";
 
 const COORDINATOR_ACTIONS = [
@@ -172,7 +180,20 @@ interface Runtime {
 	uiDirty: boolean;
 	lastWidget?: string;
 	watchId?: string;
+	widgetMounted?: boolean;
+	widgetTui?: { requestRender(force?: boolean): void };
+	browseRepaint?: () => void;
 	agentScope: AgentScope;
+}
+
+/** Colour a widget row by its leading status glyph (theme is only available inside the mount). */
+function colorizeWidget(theme: { fg(color: string, text: string): string }, line: string): string {
+	const glyph = line.trimStart()[0];
+	if (glyph === "●" || glyph === "◌" || glyph === "?") return theme.fg("accent", line);
+	if (glyph === "✗" || glyph === "⏱" || glyph === "☠") return theme.fg("error", line);
+	if (glyph === "✓") return theme.fg("success", line);
+	if (glyph === "…") return theme.fg("dim", line);
+	return line;
 }
 
 function registerCoordinator(pi: ExtensionAPI): void {
@@ -218,6 +239,31 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			}
 			changed = true;
 		}
+		// The dispatch is authoritative: a task must not keep a "failed" glyph after its
+		// worker settled, nor stay "running" after its worker timed out or was stopped.
+		for (const task of Object.values(runtime.state.tasks)) {
+			const dispatch = task.dispatchId ? runtime.state.dispatches[task.dispatchId] : undefined;
+			if (!dispatch) continue;
+			if (dispatch.status === "settled" && task.status !== "done") {
+				task.status = "done";
+				task.error = undefined;
+				task.updatedAt = nowIso();
+				changed = true;
+			} else if (
+				(dispatch.status === "failed" || dispatch.status === "timeout" || dispatch.status === "lost") &&
+				task.status !== "failed"
+			) {
+				task.status = "failed";
+				task.error = dispatch.error ?? `Worker ${dispatch.status}.`;
+				task.updatedAt = nowIso();
+				changed = true;
+			} else if (dispatch.status === "stopped" && task.status === "running") {
+				task.status = "pending";
+				task.dispatchId = undefined;
+				task.updatedAt = nowIso();
+				changed = true;
+			}
+		}
 		if (changed) {
 			refreshTaskReadiness(runtime.state);
 			saveState(runtime.root, runtime.state);
@@ -254,15 +300,50 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		if (!ctx?.hasUI) return;
 		try {
 			ctx.ui.setStatus("orchestra", statusLine(runtime.state, activeRun(runtime.state)));
-			const lines = runtime.watchId ? watchLines(runtime.watchId) : widgetLines(runtime.state, activeRun(runtime.state));
-			const key = lines.join("\n");
-			if (key !== runtime.lastWidget) {
-				runtime.lastWidget = key;
-				ctx.ui.setWidget("orchestra", lines.length > 0 ? lines : undefined);
+			if (ctx.mode === "tui") {
+				installWidget(ctx);
+			} else {
+				const lines = widgetText();
+				const key = lines.join("\n");
+				if (key !== runtime.lastWidget) {
+					runtime.lastWidget = key;
+					ctx.ui.setWidget("orchestra", lines.length > 0 ? lines : undefined);
+				}
 			}
+			runtime.browseRepaint?.();
 		} catch {
 			// UI is best effort (print/rpc modes have no widget surface).
 		}
+	}
+
+	/** The widget body: prioritised, capped and width-fitted by the render callback below. */
+	function widgetText(): string[] {
+		if (runtime.watchId) return watchLines(runtime.watchId);
+		return widgetRows(runtime.state, activeRun(runtime.state), {
+			maxLines: runtime.config.widgetMaxLines,
+			showSettled: runtime.config.widgetShowSettled,
+		});
+	}
+
+	/**
+	 * Mount the widget once as a component so it can see the viewport width and fit
+	 * rows instead of being clipped by pi. Later refreshes only invalidate + repaint.
+	 */
+	function installWidget(ctx: ExtensionContext): void {
+		if (runtime.widgetMounted) {
+			runtime.widgetTui?.requestRender();
+			return;
+		}
+		ctx.ui.setWidget("orchestra", (tui, theme) => {
+			runtime.widgetMounted = true;
+			runtime.widgetTui = tui;
+			return {
+				render(width: number) {
+					return widgetText().map((line) => colorizeWidget(theme, truncateToWidth(line, width)));
+				},
+				invalidate() {},
+			};
+		});
 	}
 
 	function watchLines(id: string): string[] {
@@ -629,6 +710,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			deps: Type.Optional(Type.Array(Type.String())),
 			timeoutMs: Type.Optional(Type.Number()),
 			tailLines: Type.Optional(Type.Number()),
+			filter: Type.Optional(
+				Type.String({ description: "Only rows matching this text (title, id, agent or status). Used by status/task_list/worker_list." }),
+			),
+			limit: Type.Optional(Type.Number({ description: "Maximum rows to return (default 20 for lists)." })),
+			offset: Type.Optional(Type.Number({ description: "Skip this many rows before returning; the footer says what is left." })),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			lastCtx = ctx;
@@ -646,10 +732,12 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						runSummary(runtime.state, run),
 						"",
 						"## Tasks",
-						tasksTable(runtime.state, run.id),
+						tasksTable(runtime.state, run.id, { filter: params.filter, limit: params.limit ?? 12, offset: params.offset }),
 						"",
 						"## Workers",
-						workersTable(runtime.state, run.id),
+						workersTable(runtime.state, run.id, { filter: params.filter, limit: 6, offset: 0 }),
+						"",
+						"Use action=task_list or action=worker_list with filter/limit/offset for more.",
 					].join("\n");
 					return textResult(body, { runId: run.id });
 				}
@@ -704,7 +792,13 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				}
 
 				case "task_list": {
-					return textResult(tasksTable(runtime.state, params.runId));
+					return textResult(
+						tasksTable(runtime.state, params.runId, {
+							filter: params.filter,
+							limit: params.limit,
+							offset: params.offset,
+						}),
+					);
 				}
 
 				case "task_update": {
@@ -746,7 +840,13 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				}
 
 				case "worker_list": {
-					return textResult(workersTable(runtime.state, params.runId));
+					return textResult(
+						workersTable(runtime.state, params.runId, {
+							filter: params.filter,
+							limit: params.limit,
+							offset: params.offset,
+						}),
+					);
 				}
 
 				case "worker_show": {
@@ -1042,6 +1142,177 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		return lines.join("\n\n");
 	}
 
+	// -- interactive browser ------------------------------------------------
+
+	/** Text fallback for print/rpc modes, where a TUI list cannot be focused. */
+	function browseText(scope: BrowseSession["scope"], filter: string): string {
+		if (scope === "workers") return workersTable(runtime.state, undefined, { filter, limit: 40 });
+		if (scope === "runs") {
+			const rows = browseItems(runtime.state, undefined, "runs", filter);
+			if (rows.length === 0) return "No runs yet.";
+			return rows.map((row) => `${row.glyph} ${shortId(row.id)} ${row.status.padEnd(8)} ${row.title} · ${row.meta}`).join("\n");
+		}
+		return tasksTable(runtime.state, undefined, { filter, limit: 40 });
+	}
+
+	function detailLines(item: { id: string; kind: string; title: string; status: string; taskId?: string; dispatchId?: string; meta: string }): string[] {
+		const lines: string[] = [];
+		if (item.kind === "task") {
+			const task = runtime.state.tasks[item.id];
+			if (task) {
+				lines.push(
+					`status:   ${item.status}`,
+					`agent:    ${task.agent ?? "(default)"}`,
+					`created:  ${task.createdAt}`,
+					`updated:  ${task.updatedAt}`,
+				);
+				if (task.description) lines.push("", task.description);
+				if (task.deps.length > 0) lines.push("", `depends on: ${task.deps.join(", ")}`);
+				if (task.error) lines.push("", `error: ${task.error}`);
+			}
+		}
+		const dispatchId = item.dispatchId ?? (item.taskId ? runtime.state.tasks[item.taskId]?.dispatchId : undefined);
+		const dispatch = dispatchId ? runtime.state.dispatches[dispatchId] : undefined;
+		if (dispatch) {
+			lines.push(
+				"",
+				`## Worker ${dispatch.id}`,
+				`agent ${dispatch.agent} · model ${dispatch.model ?? "default"} · pid ${dispatch.pid ?? "?"} · ${dispatch.usage.turns} turns · ${dispatch.usage.toolCalls} tools · ${formatCost(dispatch.usage.cost)}`,
+				`started ${dispatch.startedAt}${dispatch.endedAt ? ` · ended ${dispatch.endedAt}` : ""}`,
+			);
+			if (dispatch.error) lines.push(`error: ${dispatch.error}`);
+			if (dispatch.summary) lines.push("", "## Report", dispatch.summary);
+			const entries = readTranscript(logPath(dispatch.id), 60);
+			lines.push("", "## Transcript", transcriptText(entries) || "(no events yet)");
+		} else if (item.kind === "run") {
+			const run = runtime.state.runs[item.id];
+			if (run) lines.push(...runSummary(runtime.state, run).split("\n"));
+		} else if (item.kind === "worker") {
+			lines.push(`status: ${item.status}`, item.meta);
+		}
+		return lines;
+	}
+
+	async function showDetail(ctx: ExtensionContext, item: Parameters<typeof detailLines>[0]): Promise<void> {
+		if (ctx.mode !== "tui") {
+			notify(ctx, detailLines(item).join("\n"));
+			return;
+		}
+		await ctx.ui.custom<void>((tui, theme, keybindings, done) =>
+			createDetailComponent(
+				tui as never,
+				theme as never,
+				keybindings as never,
+				() => done(undefined),
+				{
+					title: detailTitle(item as never),
+					lines: () => detailLines(item),
+					onMount: (repaint) => {
+						runtime.browseRepaint = repaint;
+					},
+				},
+			) as never,
+		);
+		runtime.browseRepaint = undefined;
+	}
+
+	function dispatchFor(item: { taskId?: string; dispatchId?: string }): Dispatch | undefined {
+		const id = item.dispatchId ?? (item.taskId ? runtime.state.tasks[item.taskId]?.dispatchId : undefined);
+		return id ? runtime.state.dispatches[id] : undefined;
+	}
+
+	async function openBrowser(ctx: ExtensionContext, initial: Partial<BrowseSession> = {}): Promise<void> {
+		const session: BrowseSession = {
+			scope: initial.scope ?? "tasks",
+			filter: initial.filter ?? "",
+			selectedId: initial.selectedId,
+		};
+		if (ctx.mode !== "tui") {
+			notify(ctx, browseText(session.scope, session.filter));
+			return;
+		}
+		for (;;) {
+			const result = await ctx.ui.custom<BrowseResult>((tui, theme, keybindings, done) =>
+				createBrowseComponent(
+					tui as never,
+					theme as never,
+					keybindings as never,
+					done,
+					{
+						items: (scope, filter) => browseItems(runtime.state, activeRun(runtime.state), scope, filter),
+						title: () => {
+							const run = activeRun(runtime.state);
+							return run ? `orchestra — ${run.name} (${shortId(run.id)})` : "orchestra — no run";
+						},
+						initial: session,
+						onMount: (repaint) => {
+							runtime.browseRepaint = repaint;
+						},
+					},
+				) as never,
+			);
+			runtime.browseRepaint = undefined;
+			if (!result || result.kind === "close") return;
+
+			if (result.kind === "open") {
+				session.selectedId = result.item.id;
+				await showDetail(ctx, result.item);
+				continue;
+			}
+
+			session.selectedId = result.item.id;
+			if (result.kind === "useRun") {
+				runtime.state.activeRunId = result.item.runId;
+				persist();
+				notify(ctx, `Active run is now ${result.item.title}.`, "info");
+				continue;
+			}
+			const dispatch = dispatchFor(result.item);
+			if (!dispatch) {
+				notify(ctx, "That item has no worker yet. Start one with worker_start.", "warning");
+				continue;
+			}
+			if (result.kind === "follow") {
+				runtime.watchId = dispatch.id;
+				runtime.uiDirty = true;
+				refreshUI(ctx);
+				notify(ctx, `Watching ${shortId(dispatch.id)}. /orchestra unwatch to stop.`, "info");
+				continue;
+			}
+			if (result.kind === "message") {
+				const message = await ctx.ui.editor(`Message ${shortId(dispatch.id)}`, "");
+				if (!message?.trim()) continue;
+				try {
+					const sent = await sendToWorker(dispatch, message.trim(), ctx);
+					notify(ctx, sent.content[0]?.text ?? "Sent.");
+				} catch (error) {
+					notify(ctx, error instanceof Error ? error.message : String(error), "error");
+				}
+				continue;
+			}
+			if (result.kind === "stop") {
+				const ok = await ctx.ui.confirm("Stop worker", `Stop ${shortId(dispatch.id)} (${dispatch.agent})?`);
+				if (!ok) continue;
+				const worker = runtime.workers.get(dispatch.id);
+				if (worker) {
+					await worker.abort().catch(() => undefined);
+					await worker.stop().catch(() => undefined);
+					runtime.workers.delete(dispatch.id);
+				}
+				dispatch.status = "stopped";
+				dispatch.endedAt = nowIso();
+				if (dispatch.taskId) {
+					const task = runtime.state.tasks[dispatch.taskId];
+					if (task && task.dispatchId === dispatch.id) task.dispatchId = undefined;
+				}
+				refreshTaskReadiness(runtime.state);
+				persist();
+				notify(ctx, `Stopped ${shortId(dispatch.id)}.`, "info");
+				continue;
+			}
+		}
+	}
+
 	// -- command ------------------------------------------------------------
 
 	pi.registerCommand("orchestra", {
@@ -1051,6 +1322,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			ready(ctx.cwd);
 			const [sub, ...rest] = args.trim().split(/\s+/).filter(Boolean);
 			const arg = rest.join(" ");
+
+			if (!sub && ctx.mode === "tui") {
+				await openBrowser(ctx);
+				return;
+			}
 
 			switch (sub) {
 				case undefined:
@@ -1068,11 +1344,35 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					notify(ctx, body);
 					return;
 				}
+				case "browse":
+					await openBrowser(ctx, { filter: arg.trim() || undefined });
+					return;
+				case "find":
+					notify(ctx, browseText("tasks", arg.trim()));
+					return;
+				case "open": {
+					const needle = arg.trim();
+					const run = activeRun(runtime.state);
+					const candidates = [
+						...browseItems(runtime.state, run, "tasks"),
+						...browseItems(runtime.state, run, "workers"),
+						...browseItems(runtime.state, run, "runs"),
+					];
+					const item =
+						candidates.find((candidate) => candidate.id === needle) ??
+						candidates.find((candidate) => candidate.id.endsWith(needle));
+					if (!item) {
+						notify(ctx, `No task, worker or run matching "${needle}". /orchestra browse to look around.`, "error");
+						return;
+					}
+					await showDetail(ctx, item);
+					return;
+				}
 				case "tasks":
-					notify(ctx, tasksTable(runtime.state));
+					notify(ctx, tasksTable(runtime.state, undefined, { limit: 40 }));
 					return;
 				case "workers":
-					notify(ctx, workersTable(runtime.state));
+					notify(ctx, workersTable(runtime.state, undefined, { limit: 40 }));
 					return;
 				case "read": {
 					const dispatch = requireDispatch(arg.trim());
@@ -1129,7 +1429,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				default:
 					notify(
 						ctx,
-						"Usage: /orchestra [status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|questions|config]",
+						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|questions|config]",
 						"error",
 					);
 			}

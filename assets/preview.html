@@ -88,9 +88,19 @@
   .status { color: var(--accent); }
   .badge { color: var(--green); }
   .sep { color: #2b3648; }
+  .stack { display: flex; flex-direction: column; gap: 26px; }
+  .browse { padding: 14px 20px 16px; font-size: 13.5px; }
+  .browse .crumb { display: flex; justify-content: space-between; color: var(--dim); margin-bottom: 8px; }
+  .browse .crumb b { color: var(--text); }
+  .browse .row { padding: 1px 0; }
+  .browse .sel { background: #18202c; border-radius: 4px; }
+  .browse .prefix { width: 16px; color: var(--dim); }
+  .browse .state { width: 104px; }
+  .browse .keys { margin-top: 10px; color: var(--dim); border-top: 1px solid var(--border); padding-top: 8px; }
 </style>
 </head>
 <body>
+  <div class="stack">
   <div class="term">
     <div class="bar">
       <div class="dot r"></div><div class="dot y"></div><div class="dot g"></div>
@@ -126,11 +136,13 @@
     </div>
 
     <div class="widget">
-      <div class="head">orchestra</div>
-      <div class="line">session-store  (run_5e0c11ab77)</div>
-      <div class="line"><span class="ok">✓</span> Extract storage interface <span class="dim">[ab12cd34ef settled]</span></div>
-      <div class="line"><span class="accent">●</span> Port the JSONL backend <span class="dim">[9c4e7a10bd running]</span></div>
-      <div class="line"><span class="dim">·</span> Add migration tests <span class="dim">[pending]</span></div>
+      <div class="line dim">session-store  (run_5e0c11ab77)  tasks 6 · workers 5</div>
+      <div class="line"><span class="yellow">?</span> <span class="yellow">question 12s</span>  Ask whether the legacy header byte is versioned</div>
+      <div class="line"><span class="accent">●</span> <span class="accent">running 3m </span>  Port the JSONL backend</div>
+      <div class="line"><span class="red">⏱</span> <span class="red">timeout 15m</span>  Extract storage interface</div>
+      <div class="line"><span class="red">✗</span> <span class="red">failed     </span>  Add migration tests</div>
+      <div class="line"><span class="dim">◌</span> <span class="dim">ready      </span>  Compare page</div>
+      <div class="line dim">… +2 more · ✓ 3 settled · ⏱ 1 timed out — /orchestra browse</div>
       <div class="line dim">18 turns · 39 tools · ↑312k ↓17.8k · $0.71</div>
     </div>
 
@@ -145,6 +157,26 @@
       <span class="sep">│</span>
       <span>42% ctx</span>
     </div>
+  </div>
+
+  <div class="term">
+    <div class="bar">
+      <div class="dot r"></div><div class="dot y"></div><div class="dot g"></div>
+      <div class="title">pi — /orchestra browse — ~/work/session-store</div>
+    </div>
+    <div class="browse">
+      <div class="row"><div class="line bold">orchestra — session-store (run_5e0c11ab77)</div></div>
+      <div class="crumb"><div><b>tasks</b> · workers · runs</div><div>/ search</div></div>
+      <div class="row sel"><div class="prefix">→</div><div class="state yellow">? question 12s</div><div class="line">Ask whether the legacy header byte is versioned</div></div>
+      <div class="row"><div class="prefix"> </div><div class="state accent">● running 3m</div><div class="line">Port the JSONL backend <span class="dim">· 9c4e7a10bd · worker · 4 turns · $0.07</span></div></div>
+      <div class="row"><div class="prefix"> </div><div class="state red">⏱ timeout 15m</div><div class="line">Extract storage interface <span class="dim">· ab12cd34ef · worker · 11 turns</span></div></div>
+      <div class="row"><div class="prefix"> </div><div class="state red">✗ failed</div><div class="line">Add migration tests <span class="dim">· 2bd90e14c3 · worker · 3 turns</span></div></div>
+      <div class="row"><div class="prefix"> </div><div class="state dim">◌ ready</div><div class="line">Compare page</div></div>
+      <div class="row"><div class="prefix"> </div><div class="state dim">· pending</div><div class="line">Ship the changelog <span class="dim">· after 2bd90e14c3</span></div></div>
+      <div class="row"><div class="prefix"> </div><div class="state ok">✓ done</div><div class="line">Docs for the storage interface</div></div>
+      <div class="keys">↑↓ move · enter open · tab scope · m message · x stop · f follow · o use run · q quit</div>
+    </div>
+  </div>
   </div>
 </body>
 </html>

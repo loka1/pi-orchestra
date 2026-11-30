@@ -27,6 +27,7 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
 - **Never poll** with `sleep` loops or repeated `worker_list` calls. `orchestra_wait` blocks; otherwise Orca-style wake-ups arrive as messages.
 - Keep **at most 4** workers running unless the user asks for more (`maxConcurrency`).
 - Do not delegate the *decision* to a worker. Workers implement and report; you decide.
+- Watch the run with `/orchestra browse` (tasks/workers/runs, search, detail, message/stop/follow) and keep the widget small with `widgetMaxLines`. For your own view use `task_list`/`worker_list` with `filter`, `limit` and `offset` instead of dumping every row.
 - A worker owns its task while it runs. Do not edit the same files it is editing.
 - `worker_stop` is for abandoned work. A stopped task returns to `pending` and can be dispatched again.
 - Do not mark a reported failure as done. `task_update status=failed` and report the blocker.
@@ -44,6 +45,8 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
   "timeoutMs": 900000,
   "keepOpen": true,
   "notifyOnSettle": true,
+  "widgetMaxLines": 8,
+  "widgetShowSettled": false,
   "agents": { "reviewer": { "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": "read,grep,ls,bash" } }
 }
 ```
@@ -51,3 +54,5 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
 Agents are markdown files with frontmatter in `~/.pi/agent/agents/` and `.pi/agents/` (same format as pi's subagent example). A worker inherits your model when the agent names none and `inheritModel` is true.
 
 State, logs and prompts live in `.pi/orchestra/` (git-ignored by the extension itself).
+
+Status comes from the dispatch whenever one exists: a settled worker means the task is `done`, a timed-out worker keeps `⏱` with its age. Trust the dispatch, not a stale task row.

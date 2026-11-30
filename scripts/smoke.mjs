@@ -27,7 +27,18 @@ import {
 } from "../extensions/lib/state.ts";
 import { pendingQuestions, postQuestion, readAnswer, waitForAnswer, writeAnswer } from "../extensions/lib/mail.ts";
 import { readTranscript, transcriptText } from "../extensions/lib/log.ts";
-import { formatCost, formatTokens, statusLine, tasksTable, widgetLines, workersTable } from "../extensions/lib/format.ts";
+import {
+	browseItems,
+	effectiveTask,
+	formatCost,
+	formatTokens,
+	matchesQuery,
+	pageOf,
+	statusLine,
+	tasksTable,
+	widgetRows,
+	workersTable,
+} from "../extensions/lib/format.ts";
 import { getPiInvocation } from "../extensions/lib/worker.ts";
 import { DEFAULT_CONFIG, loadConfig, resolveStateDir } from "../extensions/lib/config.ts";
 
@@ -71,6 +82,7 @@ await test("state round-trips through disk", () => {
 	assert.equal(state.tasks[a.id].dispatchId, dispatch.id);
 
 	state.tasks[a.id].status = "done";
+	state.dispatches[dispatch.id].status = "settled";
 	refreshTaskReadiness(state);
 	assert.equal(state.tasks[b.id].status, "ready");
 
@@ -137,12 +149,120 @@ await test("formatting helpers produce stable output", () => {
 	assert.match(statusLine(state, run), /orchestra: \d+ running/);
 	assert.match(tasksTable(state, run.id), /first|second/);
 	assert.match(workersTable(state, run.id), /worker/);
-	assert.ok(widgetLines(state, run).length > 0);
+	assert.ok(widgetRows(state, run).length > 0);
+});
+
+await test("widget orders by urgency, caps rows and reports what it hid", () => {
+	const state = loadState(root);
+	const run = activeRun(state);
+	const ready = createTask(state, { runId: run.id, title: "a ready task" });
+	const failed = createTask(state, { runId: run.id, title: "a failed task" });
+	failed.status = "failed";
+	const running = createTask(state, { runId: run.id, title: "a running task" });
+	const dispatch = createDispatch(state, {
+		runId: run.id,
+		taskId: running.id,
+		agent: "worker",
+		spec: "work",
+		keepOpen: false,
+	});
+	state.dispatches[dispatch.id].status = "running";
+	const waiting = createTask(state, { runId: run.id, title: "a question task" });
+	const waitingDispatch = createDispatch(state, {
+		runId: run.id,
+		taskId: waiting.id,
+		agent: "worker",
+		spec: "ask",
+		keepOpen: false,
+	});
+	state.dispatches[waitingDispatch.id].status = "question";
+
+	const rows = widgetRows(state, run, { maxLines: 3, showSettled: true });
+	// header + 3 rows + hint
+	assert.ok(rows.length <= 6, `widget stayed small: ${rows.length}`);
+	assert.match(rows[1], /a question task/);
+	assert.match(rows[2], /a running task/);
+	assert.ok(
+		rows.slice(1).some((line) => /a failed task/.test(line)),
+		`failure is visible: ${rows.join(" | ")}`,
+	);
+	const capped = widgetRows(state, run, { maxLines: 2, showSettled: true });
+	assert.match(capped.at(-1), /\+\d+ more/);
+	assert.match(capped.at(-1), /browse/);
+
+	// Settled rows collapse into a counter unless asked for.
+	const hidden = widgetRows(state, run, { maxLines: 12, showSettled: false });
+	assert.ok(!hidden.some((line) => / first$/.test(line)), "settled tasks stay out of the widget");
+	assert.ok(hidden.some((line) => /settled/.test(line)));
+});
+
+await test("task status follows its dispatch instead of contradicting it", () => {
+	const state = loadState(root);
+	const run = activeRun(state);
+	const task = createTask(state, { runId: run.id, title: "reconcile me" });
+	const dispatch = createDispatch(state, { runId: run.id, taskId: task.id, agent: "worker", spec: "x", keepOpen: false });
+	state.tasks[task.id].status = "failed"; // stale row written before the worker finished
+	state.dispatches[dispatch.id].status = "settled";
+	assert.equal(effectiveTask(state, state.tasks[task.id]).status, "done");
+
+	state.dispatches[dispatch.id].status = "timeout";
+	state.tasks[task.id].status = "running";
+	const timedOut = effectiveTask(state, state.tasks[task.id]);
+	assert.equal(timedOut.status, "timeout");
+	assert.equal(timedOut.dispatch.id, dispatch.id);
+
+	const rows = widgetRows(state, run, { maxLines: 12, showSettled: true });
+	assert.ok(rows.some((line) => line.startsWith("⏱")), "timeouts get their own glyph, not a generic failure");
+	assert.ok(!rows.some((line) => line.startsWith("✗") && line.includes("reconcile me")));
+});
+
+await test("browse items filter, sort and page", () => {
+	const state = loadState(root);
+	const run = createRun(state, { name: "browse" });
+	const ready = createTask(state, { runId: run.id, title: "ready row" });
+	const failed = createTask(state, { runId: run.id, title: "failed row" });
+	failed.status = "failed";
+	const running = createTask(state, { runId: run.id, title: "running row" });
+	const dispatch = createDispatch(state, { runId: run.id, taskId: running.id, agent: "worker", spec: "x", keepOpen: false });
+	state.dispatches[dispatch.id].status = "running";
+
+	const items = browseItems(state, run, "tasks");
+	assert.equal(items.length, 3);
+	assert.ok(items.every((item) => item.kind === "task"));
+	// Running before failures before ready.
+	assert.deepEqual(
+		items.map((item) => item.title),
+		["running row", "failed row", "ready row"],
+	);
+
+	const matches = browseItems(state, run, "tasks", "fail");
+	assert.equal(matches.length, 1);
+	assert.equal(matches[0].title, "failed row");
+	assert.equal(browseItems(state, run, "tasks", "no such thing").length, 0);
+	assert.ok(browseItems(state, run, "workers").every((item) => item.kind === "worker"));
+	assert.ok(browseItems(state, run, "runs").some((item) => item.id === run.id));
+
+	assert.equal(matchesQuery("a  b", ["a", "b"]), true);
+	assert.equal(matchesQuery("a c", ["a", "b"]), false);
+
+	const page = pageOf([1, 2, 3, 4, 5], { limit: 2 });
+	assert.deepEqual(page.rows, [1, 2]);
+	assert.match(page.footer, /showing 1–2 of 5/);
+	assert.match(page.footer, /offset=2/);
+	const last = pageOf([1, 2, 3, 4, 5], { limit: 2, offset: 4 });
+	assert.deepEqual(last.rows, [5]);
+	assert.match(last.footer, /showing 5–5 of 5/);
+	assert.equal(pageOf([1], { limit: 20 }).footer, undefined);
+	assert.match(tasksTable(state, run.id, { limit: 1 }), /offset=1/);
 });
 
 await test("config merges defaults, global and project files", () => {
 	const dir = mkdtempSync(join(tmpdir(), "orchestra-config-"));
 	mkdirSync(join(dir, ".pi"), { recursive: true });
+	// A temp HOME from the start: the developer's real ~/.pi/agent/orchestra.json must not leak in.
+	const home = mkdtempSync(join(tmpdir(), "orchestra-home-"));
+	const previousHome = process.env.HOME;
+	process.env.HOME = home;
 
 	// Project file only: defaults plus the override.
 	writeFileSync(join(dir, ".pi", "orchestra.json"), JSON.stringify({ maxConcurrency: 2 }));
@@ -151,15 +271,11 @@ await test("config merges defaults, global and project files", () => {
 	assert.equal(projectOnly.config.timeoutMs, DEFAULT_CONFIG.timeoutMs);
 	assert.ok(projectOnly.sources.some((source) => source.endsWith(join(".pi", "orchestra.json"))));
 
-	// A temp HOME so the test never depends on the developer's own global config.
-	const home = mkdtempSync(join(tmpdir(), "orchestra-home-"));
 	mkdirSync(join(home, ".pi", "agent"), { recursive: true });
 	writeFileSync(
 		join(home, ".pi", "agent", "orchestra.json"),
 		JSON.stringify({ maxConcurrency: 9, defaultAgent: "global-agent" }),
 	);
-	const previousHome = process.env.HOME;
-	process.env.HOME = home;
 	try {
 		const merged = loadConfig(dir);
 		assert.equal(merged.config.maxConcurrency, 2, "project wins over global");
