@@ -711,6 +711,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		budgetUsd?: number;
 		budgetMs?: number;
 		resumeFrom?: Dispatch;
+		retryOf?: Dispatch;
 		message?: string;
 	}): Promise<{ dispatch: Dispatch; worker: WorkerProcess }> {
 		const cwd = runtime.cwd;
@@ -740,10 +741,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			throw new Error(`Unknown agent "${agentName}". Available agents: ${agentNames(cwd)}.`);
 		}
 
+		const previous = input.resumeFrom ?? input.retryOf;
 		const override = runtime.config.agents[agent.name] ?? {};
 		const inherited = currentModel(input.ctx);
 		const requested: ModelRef | undefined = resolveModelChoice({
-			requested: { model: input.model, provider: input.provider },
+			requested: { model: input.model ?? previous?.model, provider: input.provider ?? previous?.provider },
 			agent: {
 				model: override.model ?? agent.model,
 				provider: override.provider ?? agent.provider,
@@ -752,8 +754,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			known: knownModels(input.ctx),
 			inherit: runtime.config.inheritModel,
 		});
-		const thinking = input.thinking ?? override.thinking ?? agent.thinking;
-		const tools = input.tools ?? override.tools ?? agent.tools;
+		const thinking = input.thinking ?? previous?.thinking ?? override.thinking ?? agent.thinking;
+		const tools = input.tools ?? previous?.tools ?? override.tools ?? agent.tools;
 
 		// Make the provider available inside the isolated worker, then prove the worker
 		// really sees the model; otherwise use the coordinator's model instead of letting
@@ -771,7 +773,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		const modelNote = picked.note;
 		const extensions = extensionsFor(model);
 
-		const spec = input.spec.trim() || input.resumeFrom?.spec.trim() || "";
+		const spec = input.spec.trim() || input.resumeFrom?.spec.trim() || input.retryOf?.spec.trim() || "";
 		if (!spec) throw new Error("A worker needs a non-empty spec.");
 
 		// Only a stored session can be reopened; a no-session worker has nothing to resume.
@@ -798,6 +800,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			budgetMs: input.budgetMs ?? (runtime.config.budgetMsPerWorker || undefined),
 			sessionId,
 			resumedFrom: input.resumeFrom?.id,
+			retryOf: input.retryOf?.id,
 			keepOpen: runtime.config.keepOpen,
 		});
 
@@ -890,7 +893,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 
 		const prompt = input.resumeFrom
 			? resumePreamble(dispatch, run.name, cwd, input.resumeFrom, input.message)
-			: workerPreamble(dispatch, run.name, cwd, spec);
+			: input.retryOf
+				? retryPreamble(dispatch, run.name, cwd, input.retryOf, spec, input.message)
+				: workerPreamble(dispatch, run.name, cwd, spec);
 		try {
 			await worker.prompt(prompt);
 		} catch (error) {
@@ -941,6 +946,39 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			"- If you need a decision that belongs to the orchestrator, call `orchestra_ask` with one focused question.",
 			"- Finish with a short report: what you changed, evidence, and anything unfinished.",
 		].join("\n");
+	}
+
+	/** Prompt for a repair attempt: the old failure is part of the brief. */
+	function retryPreamble(
+		dispatch: Dispatch,
+		runName: string,
+		cwd: string,
+		previous: Dispatch,
+		spec: string,
+		message?: string,
+	): string {
+		const report = (previous.summary ?? "").trim();
+		return [
+			`You are worker ${dispatch.id} (agent "${dispatch.agent}") in run "${runName}". This is a repair attempt for dispatch ${previous.id}, which ended as ${previous.status}.`,
+			`Working directory: ${cwd}`,
+			"",
+			"## Previous attempt",
+			previous.error ? `error: ${previous.error}` : "error: (none recorded)",
+			previous.lastToolCall ? `last tool: ${previous.lastToolCall}` : "",
+			report ? `report:\n${report.length > 2000 ? `${report.slice(0, 2000)}\n…[truncated]` : report}` : "",
+			"",
+			"## Task",
+			spec,
+			message ? `\n## Note from the orchestrator\n${message}` : "",
+			"",
+			"## Rules",
+			"- Do not repeat work the previous attempt already finished; verify the tree first (git status, diff).",
+			"- Work autonomously; you own this task until you report back.",
+			"- If you need a decision that belongs to the orchestrator, call `orchestra_ask` with one focused question.",
+			"- Finish with a short report: what you changed, evidence, and what is still blocking.",
+		]
+			.filter((line) => line !== undefined)
+			.join("\n");
 	}
 
 	async function finalize(dispatchId: string): Promise<void> {
@@ -1062,7 +1100,10 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				Type.String({ description: "run_create: build the run and its tasks from .pi/orchestra/templates/<name>.md." }),
 			),
 			message: Type.Optional(
-				Type.String({ description: "Message for a resumed worker (worker_resume); defaults to 'continue where you stopped'." }),
+				Type.String({ description: "Message for a resumed or retried worker; on resume it defaults to 'continue where you stopped'." }),
+			),
+			retryOf: Type.Optional(
+				Type.String({ description: "worker_start: repair this dispatch — reuse its spec/agent/tools and prepend the failure." }),
 			),
 			filter: Type.Optional(
 				Type.String({ description: "Only rows matching this text (title, id, agent or status). Used by status/task_list/worker_list." }),
@@ -1197,8 +1238,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				}
 
 				case "worker_start": {
-					if (!params.spec && !params.taskId) {
-						throw new Error("worker_start requires `spec` (a self-contained task) or `taskId`.");
+					if (!params.spec && !params.taskId && !params.retryOf) {
+						throw new Error("worker_start requires `spec` (a self-contained task), `taskId` or `retryOf`.");
 					}
 					const task = params.taskId ? runtime.state.tasks[params.taskId] : undefined;
 					const spec =
@@ -1216,6 +1257,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						tools: params.tools,
 						budgetUsd: params.budgetUsd,
 						budgetMs: params.budgetMs,
+						retryOf: params.retryOf ? requireDispatch(params.retryOf) : undefined,
+						message: params.message,
 					});
 					return textResult(
 						`${dispatchGlyph(dispatch)} Started ${dispatch.agent} worker ${dispatch.id} (pid ${dispatch.pid ?? "?"}) model=${formatModel(dispatch)}.${dispatch.modelNote ? `\nNote: ${dispatch.modelNote}` : ""} End your turn or use orchestra_wait; you will be woken when it settles.`,
@@ -1881,6 +1924,34 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					notify(ctx, `Stopped ${dispatch.id}.`, "info");
 					return;
 				}
+				case "retry": {
+					const [id, ...words] = arg.trim().split(/\s+/);
+					if (!id) {
+						notify(ctx, "Usage: /orchestra retry <dispatch id> [note]", "error");
+						return;
+					}
+					const previous = requireDispatch(id);
+					try {
+						const { dispatch } = await startWorker({
+							ctx,
+							spec: previous.spec,
+							agentName: previous.agent,
+							taskId: previous.taskId,
+							model: previous.model,
+							provider: previous.provider,
+							thinking: previous.thinking,
+							tools: previous.tools,
+							budgetUsd: previous.budgetUsd,
+							budgetMs: previous.budgetMs,
+							retryOf: previous,
+							message: words.join(" ") || undefined,
+						});
+						notify(ctx, `Retrying ${previous.id} as ${dispatch.id}.`, "info");
+					} catch (error) {
+						notify(ctx, error instanceof Error ? error.message : String(error), "error");
+					}
+					return;
+				}
 				case "resume": {
 					const [id, ...words] = arg.trim().split(/\s+/);
 					if (!id) {
@@ -1998,7 +2069,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				default:
 					notify(
 						ctx,
-						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|resume <id> [msg]|questions|config]",
+						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|resume <id> [msg]|retry <id> [note]|questions|config]",
 						"error",
 					);
 			}

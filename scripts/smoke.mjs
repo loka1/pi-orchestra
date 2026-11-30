@@ -648,6 +648,16 @@ await test("a dispatch records the session it can be resumed from", () => {
 	assert.equal(resumed.sessionId, sessionId, "resume reuses the same pi session");
 	assert.equal(resumed.resumedFrom, first.id);
 	assert.notEqual(resumed.id, first.id, "resume is a new dispatch");
+
+	const repair = createDispatch(state, {
+		runId: run.id,
+		agent: "worker",
+		spec: first.spec,
+		retryOf: first.id,
+		keepOpen: false,
+	});
+	assert.equal(repair.retryOf, first.id);
+	assert.equal(repair.sessionId, undefined, "a retry starts clean");
 });
 
 await test("worker invocation resolves to a runnable command", () => {

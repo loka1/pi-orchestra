@@ -84,8 +84,10 @@ export interface Dispatch {
 	budgetMs?: number;
 	/** pi session id, recorded when `sessionMode` is "session" so it can be resumed. */
 	sessionId?: string;
-	/** Dispatch this one continues (resume or retry). */
+	/** Dispatch this one continues (same session). */
 	resumedFrom?: string;
+	/** Dispatch this one repairs (fresh context, with the failure prepended). */
+	retryOf?: string;
 	/** Why the coordinator stopped it, as opposed to the worker finishing. */
 	stopReason?: "budget" | "stall" | "user" | "timeout";
 	/** Human-readable explanation of the stop/budget event. */

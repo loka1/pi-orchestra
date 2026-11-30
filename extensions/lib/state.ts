@@ -160,6 +160,7 @@ export function createDispatch(
 		budgetMs?: number;
 		sessionId?: string;
 		resumedFrom?: string;
+		retryOf?: string;
 		keepOpen: boolean;
 	},
 ): Dispatch {
@@ -177,6 +178,7 @@ export function createDispatch(
 		budgetMs: input.budgetMs,
 		sessionId: input.sessionId,
 		resumedFrom: input.resumedFrom,
+		retryOf: input.retryOf,
 		lastEventAt: nowIso(),
 		thinking: input.thinking,
 		tools: input.tools,
