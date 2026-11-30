@@ -11,6 +11,16 @@ pi install npm:@loka1/pi-orchestra
 Add `-l` to install into the current project (`.pi/settings.json`) instead of your
 personal settings. Reload an open session with `/reload`.
 
+`npm:@loka1/pi-orchestra` resolves from the npm registry; `git:` always tracks the
+repository, so it is the way to get unreleased commits or to install before a
+version is on npm. Releases carry the same tarball as an asset, which installs
+from a file path:
+
+```bash
+gh release download v0.5.0 --pattern '*.tgz'
+pi install ./loka1-pi-orchestra-0.5.0.tgz
+```
+
 ## Try it without installing
 
 ```bash

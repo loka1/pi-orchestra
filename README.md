@@ -42,12 +42,20 @@ you (coordinator)                    worker (pi --mode rpc)
 
 ## Install
 
-As a package (npm or git):
+As a package (npm or git — `git:` always tracks the repository, `npm:` follows
+[the registry](https://www.npmjs.com/package/@loka1/pi-orchestra)):
 
 ```bash
 pi install git:github.com/loka1/pi-orchestra
-# or
+# or, once the version is on npm
 pi install npm:@loka1/pi-orchestra
+```
+
+Every release also ships a tarball asset, if you would rather pin a file:
+
+```bash
+gh release download v0.5.0 --pattern '*.tgz'
+pi install ./loka1-pi-orchestra-0.5.0.tgz
 ```
 
 Try it without installing:
