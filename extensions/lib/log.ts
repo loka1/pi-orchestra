@@ -5,7 +5,8 @@
  * These helpers turn that stream into a compact, human-readable transcript.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 
 import { redact } from "./redact.ts";
 
@@ -133,4 +134,76 @@ export function transcriptText(entries: LogEntry[]): string {
 			}
 		})
 		.join("\n"));
+}
+
+
+// ---------------------------------------------------------------------------
+// search across transcripts
+// ---------------------------------------------------------------------------
+
+export interface SearchHit {
+	dispatchId: string;
+	/** 1-based line number in the JSONL file, so a hit can be traced back. */
+	line: number;
+	kind: LogEntry["kind"];
+	text: string;
+}
+
+function matches(tokens: string[], text: string): boolean {
+	const haystack = text.toLowerCase();
+	return tokens.every((token) => haystack.includes(token));
+}
+
+/** Every rendered entry of one log that matches all tokens. */
+export function searchTranscript(logPath: string, query: string, limit = 20): SearchHit[] {
+	const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+	if (tokens.length === 0 || limit <= 0) return [];
+	let raw: string;
+	try {
+		raw = readFileSync(logPath, "utf8");
+	} catch {
+		return [];
+	}
+	const dispatchId = logPath.split("/").pop()?.replace(/\.jsonl$/, "") ?? logPath;
+	const hits: SearchHit[] = [];
+	const lines = raw.split("\n");
+	for (let index = 0; index < lines.length; index += 1) {
+		const line = lines[index];
+		if (!line?.trim()) continue;
+		const entry = renderLogLine(line);
+		if (!entry) continue;
+		const text = redact(entry.text);
+		if (!matches(tokens, text)) continue;
+		hits.push({ dispatchId, line: index + 1, kind: entry.kind, text });
+		if (hits.length >= limit) break;
+	}
+	return hits;
+}
+
+/** Search every log in a store, newest dispatch files first. */
+export function searchLogs(
+	logsDir: string,
+	query: string,
+	options: { limit?: number; dispatches?: string[] } = {},
+): SearchHit[] {
+	if (!existsSync(logsDir)) return [];
+	const limit = options.limit ?? 40;
+	if (limit <= 0) return [];
+	const wanted = options.dispatches ? new Set(options.dispatches) : undefined;
+	let files: string[];
+	try {
+		files = readdirSync(logsDir).filter((file) => file.endsWith(".jsonl"));
+	} catch {
+		return [];
+	}
+	files.sort();
+	const hits: SearchHit[] = [];
+	for (const file of files) {
+		const dispatchId = file.replace(/\.jsonl$/, "");
+		if (wanted && !wanted.has(dispatchId)) continue;
+		const found = searchTranscript(join(logsDir, file), query, limit - hits.length);
+		hits.push(...found);
+		if (hits.length >= limit) break;
+	}
+	return hits;
 }

@@ -30,7 +30,7 @@ import { type AgentScope, discoverAgents, findAgent } from "./lib/agents.ts";
 import { type OrchestraConfig, DEFAULT_CONFIG, loadConfig, resolveStateDir } from "./lib/config.ts";
 import { type Dispatch, type Gate, type OrchestraState, type Task, activeRun, archiveRuns, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, nowIso, refreshTaskReadiness, runOf, saveState, storePaths } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
-import { readTranscript, transcriptText } from "./lib/log.ts";
+import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
 import {
 	browseItems,
 	dispatchGlyph,
@@ -85,6 +85,7 @@ const COORDINATOR_ACTIONS = [
 	"answer",
 	"gate_list",
 	"archive",
+	"search",
 	"reset",
 ] as const;
 
@@ -1046,6 +1047,45 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					return textResult(gates.map(questionReport).join("\n\n"));
 				}
 
+				case "search": {
+					const query = (params.filter ?? "").trim();
+					if (!query) throw new Error("search requires `filter` (the text to look for in worker transcripts).");
+					const scoped = params.runId ? [params.runId] : activeRun(runtime.state) ? [activeRun(runtime.state)?.id as string] : [];
+					const dispatchIds =
+						params.runId || scoped.length
+							? Object.values(runtime.state.dispatches)
+									.filter((dispatch) => scoped.length === 0 || scoped.includes(dispatch.runId))
+									.map((dispatch) => dispatch.id)
+							: undefined;
+					const hits = searchLogs(storePaths(runtime.root).logsDir, query, {
+						limit: params.limit ?? 30,
+						dispatches: dispatchIds,
+					});
+					if (hits.length === 0) {
+						return textResult(`No transcript matches for "${query}".`);
+					}
+					const byDispatch = new Map<string, typeof hits>();
+					for (const hit of hits) {
+						const list = byDispatch.get(hit.dispatchId) ?? [];
+						list.push(hit);
+						byDispatch.set(hit.dispatchId, list);
+					}
+					const lines = [`${hits.length} match(es) for "${query}" in ${byDispatch.size} worker(s):`];
+					for (const [dispatchId, list] of byDispatch) {
+						const dispatch = runtime.state.dispatches[dispatchId];
+						const task = dispatch?.taskId ? runtime.state.tasks[dispatch.taskId] : undefined;
+						lines.push(
+							"",
+							`${dispatchGlyph(dispatch ?? { status: "lost" })} ${dispatchId} — ${dispatch?.status ?? "unknown"} · ${
+								task?.title ?? dispatch?.agent ?? "worker"
+							}`,
+						);
+						for (const hit of list) lines.push(`  ${hit.line}: ${hit.kind === "tool" ? "→ " : ""}${hit.text}`);
+					}
+					lines.push("", `Narrow it with filter="two words" or action=worker_read dispatch=<id>.`);
+					return textResult(lines.join("\n"), { query, hits: hits.length });
+				}
+
 				case "archive": {
 					const result = archiveRuns(runtime.root, runtime.state, {
 						keep: params.keep ?? 5,
@@ -1529,6 +1569,26 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					notify(ctx, `Stopped ${dispatch.id}.`, "info");
 					return;
 				}
+				case "grep": {
+					const query = arg.trim();
+					if (!query) {
+						notify(ctx, "Usage: /orchestra grep <text>", "error");
+						return;
+					}
+					const hits = searchLogs(storePaths(runtime.root).logsDir, query, { limit: 30 });
+					notify(
+						ctx,
+						hits.length === 0
+							? `No transcript matches for "${query}".`
+							: hits
+									.map(
+										(hit) =>
+											`${shortId(hit.dispatchId)}:${hit.line} ${hit.kind === "tool" ? "→ " : ""}${hit.text}`,
+									)
+									.join("\n"),
+					);
+					return;
+				}
 				case "archive": {
 					const keep = Number(arg.trim() || 5);
 					const result = archiveRuns(runtime.root, runtime.state, { keep: Number.isFinite(keep) ? keep : 5 });
@@ -1562,7 +1622,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				default:
 					notify(
 						ctx,
-						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|questions|config]",
+						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|questions|config]",
 						"error",
 					);
 			}

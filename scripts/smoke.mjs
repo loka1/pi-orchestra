@@ -27,7 +27,7 @@ import {
 	storePaths,
 } from "../extensions/lib/state.ts";
 import { pendingQuestions, postQuestion, readAnswer, waitForAnswer, writeAnswer } from "../extensions/lib/mail.ts";
-import { readTranscript, renderLogLine, transcriptText } from "../extensions/lib/log.ts";
+import { readTranscript, renderLogLine, searchLogs, searchTranscript, transcriptText } from "../extensions/lib/log.ts";
 import { redact, redactRecord } from "../extensions/lib/redact.ts";
 import {
 	browseItems,
@@ -483,6 +483,43 @@ await test("archiving keeps recent runs live and moves the rest aside", () => {
 	assert.deepEqual(explicit.archived, [runs[2].id]);
 	assert.equal(state.activeRunId, undefined, "no run left to be active");
 	assert.deepEqual(archiveRuns(dir, state, { keep: 5 }), { archived: [], dirs: {}, kept: [] });
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await test("transcripts are searchable, with line numbers and scope", () => {
+	const dir = mkdtempSync(join(tmpdir(), "orchestra-search-"));
+	const one = join(dir, "dispatch_a.jsonl");
+	writeFileSync(
+		one,
+		[
+			JSON.stringify({ type: "agent_start" }),
+			JSON.stringify({ type: "tool_execution_start", toolName: "bash", args: { command: "npm test" } }),
+			JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "42 passing" }] } }),
+		].join("\n"),
+	);
+	writeFileSync(
+		join(dir, "dispatch_b.jsonl"),
+		JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "nothing here" }] } }),
+	);
+
+	const hits = searchTranscript(one, "passing");
+	assert.equal(hits.length, 1);
+	assert.equal(hits[0].line, 3);
+	assert.equal(hits[0].dispatchId, "dispatch_a");
+	assert.equal(hits[0].kind, "text");
+
+	assert.equal(searchTranscript(one, "npm test").length, 1, "tool args are searchable");
+	assert.equal(searchTranscript(one, "nope").length, 0);
+	assert.equal(searchTranscript(one, "  ").length, 0, "empty query matches nothing");
+	// Multiple tokens are ANDed.
+	assert.equal(searchTranscript(one, "42 passing").length, 1);
+	assert.equal(searchTranscript(one, "42 nothing").length, 0);
+
+	const all = searchLogs(dir, "passing");
+	assert.deepEqual(all.map((hit) => hit.dispatchId), ["dispatch_a"]);
+	assert.equal(searchLogs(dir, "passing", { dispatches: ["dispatch_b"] }).length, 0);
+	assert.equal(searchLogs(dir, "nothing")[0].dispatchId, "dispatch_b");
+	assert.equal(searchLogs(dir, "passing", { limit: 0 }).length, 0);
 	rmSync(dir, { recursive: true, force: true });
 });
 
