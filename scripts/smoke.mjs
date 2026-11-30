@@ -22,8 +22,12 @@ import {
 	ensureStore,
 	loadState,
 	newId,
+	assertNoCycle,
+	cyclicTasks,
+	findDependencyCycle,
 	refreshTaskReadiness,
 	saveState,
+	setTaskDeps,
 	storePaths,
 } from "../extensions/lib/state.ts";
 import { pendingQuestions, postQuestion, readAnswer, waitForAnswer, writeAnswer } from "../extensions/lib/mail.ts";
@@ -574,6 +578,35 @@ await test("templates parse into a run and ordered tasks", () => {
 	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
 	assert.equal(findTemplate(cwd, "missing"), undefined);
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("dependency cycles are refused and flagged", () => {
+	const state = loadState(root);
+	const run = createRun(state, { name: "cycles" });
+	const a = createTask(state, { runId: run.id, title: "A" });
+	const b = createTask(state, { runId: run.id, title: "B", deps: [a.id] });
+	const c = createTask(state, { runId: run.id, title: "C", deps: [b.id] });
+
+	assert.throws(() => setTaskDeps(state, a.id, [c.id]), /Dependency cycle: A -> C -> B -> A|Dependency cycle/);
+	assert.equal(a.deps.length, 0, "the rejected edit did not apply");
+	assert.throws(() => setTaskDeps(state, a.id, [a.id]), /cannot depend on itself/);
+	assert.throws(() => setTaskDeps(state, a.id, ["task_nope"]), /Unknown dependency/);
+	assert.throws(() => createTask(state, { runId: run.id, title: "D", deps: ["task_nope"] }), /Unknown dependency/);
+
+	// A cycle that already sits in state is blocked with an explanation.
+	b.deps = [c.id];
+	refreshTaskReadiness(state);
+	const cycles = cyclicTasks(state);
+	assert.ok(cycles.has(b.id) && cycles.has(c.id));
+	assert.equal(state.tasks[b.id]?.status, "blocked");
+	assert.match(state.tasks[b.id]?.error ?? "", /dependency cycle: B -> C -> B/);
+	assert.ok(findDependencyCycle(state, b.id));
+	assert.equal(findDependencyCycle(state, a.id), undefined);
+
+	// Repairing the graph unblocks it again.
+	setTaskDeps(state, b.deps.includes(c.id) ? b.id : c.id, [a.id]);
+	refreshTaskReadiness(state);
+	assert.equal(cyclicTasks(state).size, 0);
 });
 
 await test("run metrics add up, plot a timeline and export as jsonl", () => {

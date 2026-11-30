@@ -123,6 +123,64 @@ export function createRun(
 	return run;
 }
 
+/**
+ * Follow `deps` from one task and return the path back to it when they loop.
+ * Returns undefined when the graph under `taskId` is acyclic.
+ */
+export function findDependencyCycle(state: OrchestraState, taskId: string): string[] | undefined {
+	const path: string[] = [];
+	const seen = new Set<string>();
+	const walk = (id: string): string[] | undefined => {
+		if (seen.has(id)) return undefined;
+		seen.add(id);
+		path.push(id);
+		for (const dep of state.tasks[id]?.deps ?? []) {
+			if (dep === taskId) return [...path, taskId];
+			const found = walk(dep);
+			if (found) return found;
+		}
+		path.pop();
+		return undefined;
+	};
+	return walk(taskId);
+}
+
+/** Throw when setting `deps` on `taskId` would create a dependency loop. */
+export function assertNoCycle(state: OrchestraState, taskId: string, deps: string[]): void {
+	const clone: OrchestraState = { ...state, tasks: { ...state.tasks } };
+	if (clone.tasks[taskId]) clone.tasks[taskId] = { ...(clone.tasks[taskId] as Task), deps };
+	for (const dep of deps) {
+		if (dep === taskId) throw new Error(`Task ${taskId} cannot depend on itself.`);
+		if (!clone.tasks[dep]) throw new Error(`Unknown dependency ${dep}.`);
+	}
+	const cycle = findDependencyCycle(clone, taskId);
+	if (cycle) {
+		const titles = cycle.map((id) => clone.tasks[id]?.title ?? id);
+		throw new Error(`Dependency cycle: ${titles.join(" -> ")}.`);
+	}
+}
+
+/** Tasks that are part of a loop, mapped to their path, for load-time repair. */
+export function cyclicTasks(state: OrchestraState): Map<string, string[]> {
+	const found = new Map<string, string[]>();
+	for (const task of Object.values(state.tasks)) {
+		if (task.deps.length === 0) continue;
+		const cycle = findDependencyCycle(state, task.id);
+		if (cycle) found.set(task.id, cycle);
+	}
+	return found;
+}
+
+export function setTaskDeps(state: OrchestraState, taskId: string, deps: string[]): Task {
+	const task = state.tasks[taskId];
+	if (!task) throw new Error(`Unknown task ${taskId}.`);
+	assertNoCycle(state, taskId, deps);
+	task.deps = [...new Set(deps)];
+	task.updatedAt = nowIso();
+	refreshTaskReadiness(state);
+	return task;
+}
+
 export function createTask(
 	state: OrchestraState,
 	input: { runId: string; title: string; description?: string; agent?: string; deps?: string[] },
@@ -139,6 +197,10 @@ export function createTask(
 		createdAt: now,
 		updatedAt: now,
 	};
+	for (const dep of task.deps) {
+		if (!state.tasks[dep]) throw new Error(`Unknown dependency ${dep}.`);
+		if (dep === task.id) throw new Error("A task cannot depend on itself.");
+	}
 	state.tasks[task.id] = task;
 	refreshTaskReadiness(state);
 	return task;
@@ -211,8 +273,20 @@ export function listDispatches(state: OrchestraState, runId?: string): Dispatch[
 }
 
 export function refreshTaskReadiness(state: OrchestraState): void {
+	const cycles = cyclicTasks(state);
+	for (const [taskId, cycle] of cycles) {
+		const task = state.tasks[taskId];
+		if (!task || task.status === "running" || task.status === "done") continue;
+		const note = `dependency cycle: ${cycle.map((id) => state.tasks[id]?.title ?? id).join(" -> ")}`;
+		if (task.status !== "blocked" || task.error !== note) {
+			task.status = "blocked";
+			task.error = note;
+			task.updatedAt = nowIso();
+		}
+	}
 	for (const task of Object.values(state.tasks)) {
 		if (task.status !== "pending" && task.status !== "ready" && task.status !== "blocked") continue;
+		if (cycles.has(task.id)) continue;
 		const deps = task.deps.map((dep) => state.tasks[dep]).filter(Boolean);
 		if (deps.some((dep) => dep.status === "failed")) {
 			if (task.status !== "blocked") {

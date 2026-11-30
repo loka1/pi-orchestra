@@ -28,7 +28,8 @@ import { fileURLToPath } from "node:url";
 
 import { type AgentScope, discoverAgents, findAgent } from "./lib/agents.ts";
 import { type OrchestraConfig, DEFAULT_CONFIG, loadConfig, resolveStateDir } from "./lib/config.ts";
-import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, activeRun, archiveRuns, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, newId, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
+import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, activeRun, archiveRuns, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, newId,
+	setTaskDeps, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
 import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
 import { metricsJsonl, metricsTable, runMetrics } from "./lib/metrics.ts";
@@ -1112,8 +1113,12 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			dispatch: Type.Optional(Type.String()),
 			questionId: Type.Optional(Type.String()),
 			answer: Type.Optional(Type.String()),
-			status: Type.Optional(Type.String()),
-			deps: Type.Optional(Type.Array(Type.String())),
+			status: Type.Optional(Type.String({ description: "task_update: new status." })),
+			deps: Type.Optional(
+				Type.Array(Type.String(), {
+					description: "task_update: replace a task's dependencies (cycles and unknown ids are refused).",
+				}),
+			),
 			timeoutMs: Type.Optional(Type.Number()),
 			tailLines: Type.Optional(Type.Number()),
 			keep: Type.Optional(Type.Number({ description: "archive: how many of the newest runs to keep (default 5)." })),
@@ -1254,17 +1259,24 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				}
 
 				case "task_update": {
-					if (!params.taskId || !params.status) throw new Error("task_update requires taskId and status.");
+					if (!params.taskId) throw new Error("task_update requires taskId.");
 					const task = runtime.state.tasks[params.taskId];
 					if (!task) throw new Error(`Unknown task ${params.taskId}.`);
-					const allowed = ["pending", "ready", "running", "done", "failed", "blocked"];
-					if (!allowed.includes(params.status)) throw new Error(`status must be one of ${allowed.join(", ")}.`);
-					task.status = params.status as Task["status"];
+					if (params.deps) setTaskDeps(runtime.state, task.id, params.deps);
+					if (params.status) {
+						const allowed = ["pending", "ready", "running", "done", "failed", "blocked"];
+						if (!allowed.includes(params.status)) throw new Error(`status must be one of ${allowed.join(", ")}.`);
+						task.status = params.status as Task["status"];
+						if (task.status !== "blocked") task.error = undefined;
+					} else if (!params.deps) {
+						throw new Error("task_update requires status or deps.");
+					}
 					if (params.description) task.description = params.description;
 					task.updatedAt = nowIso();
 					refreshTaskReadiness(runtime.state);
 					persist();
-					return textResult(`Task ${task.id} is now ${task.status}.`);
+					const depsNote = params.deps ? ` deps: ${task.deps.map(shortId).join(", ") || "none"}` : "";
+					return textResult(`Task ${task.id} is now ${task.status}.${depsNote}`);
 				}
 
 				case "worker_start": {
