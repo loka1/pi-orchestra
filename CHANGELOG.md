@@ -16,12 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   while it runs, a follow-up turn once it has settled. Header shows status, model,
   turns, spend vs budget; `ctrl+t` toggles thinking, `ctrl+o` expands tool output,
   `ctrl+e` opens the editor, `esc` returns to the browser and `ctrl+g` to your own
-  session. `/stop`, `/retry`, `/resume`, `/diff` work from the composer.
+  session. `/stop`, `/retry`, `/resume`, `/diff`, `/open`, `/back`, `/exit` and
+  `/help` work from the composer.
 - `action=chat dispatch=<id> [includeThinking=true]` and `/orchestra chat <id>`
   render the same conversation as text, for print/RPC modes.
 - `extensions/lib/chat.ts` maps the worker event stream into conversation blocks
   (brief, assistant, thinking, tool, result, error), folding the dispatch
   preamble down to its task.
+- **`/orchestra runs` and `/orchestra use <run>`.** List runs newest-first (the
+  active one is marked) and switch the active run from the prompt, matching the
+  `run_list` / `run_use` tool actions.
 - **`/orchestra` argument completion.** Tab after `/orchestra` completes the
   subcommand (with a one-line description), and a second tab completes live
   dispatch, task, run and template ids where a command takes one.

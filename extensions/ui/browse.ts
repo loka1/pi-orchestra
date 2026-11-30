@@ -455,10 +455,10 @@ export function createDetailComponent(
 				return;
 			}
 			const nav = navKey(data, keybindings);
-			if (keybindings.matches(data, "tui.select.up") || data === "k") {
+			if (keybindings.matches(data, "tui.select.up")) {
 				following = false;
 				offset -= 1;
-			} else if (keybindings.matches(data, "tui.select.down") || data === "j") {
+			} else if (keybindings.matches(data, "tui.select.down")) {
 				following = false;
 				offset += 1;
 			} else if (nav === "pageUp") {
