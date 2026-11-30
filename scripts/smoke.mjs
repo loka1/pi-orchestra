@@ -45,6 +45,8 @@ import { readTranscript, renderLogLine, searchLogs, searchTranscript, transcript
 import { redact, redactRecord } from "../extensions/lib/redact.ts";
 import {
 	browseItems,
+	dispatchGlyph,
+	dispatchReport,
 	effectiveTask,
 	formatCost,
 	formatTokens,
@@ -707,6 +709,26 @@ await test("a dispatch can carry its own timeout override", () => {
 	assert.equal(dispatch.timeoutMode, "idle");
 	const plain = createDispatch(state, { runId: run.id, agent: "worker", spec: "x", keepOpen: false });
 	assert.equal(plain.timeoutMs, undefined, "undefined means: use the config");
+});
+
+await test("a deliberate stop never reads as a settle", () => {
+	const state = emptyState();
+	const run = createRun(state, { name: "r", goal: "g" });
+	const raced = createDispatch(state, { runId: run.id, agent: "reviewer", spec: "review docs", keepOpen: false });
+	// The shape finalize() produces when the exit handler wins the race with stopDispatchNow().
+	raced.status = "settled";
+	raced.stopReason = "user";
+	raced.stopNote = "Stopped from the browser.";
+	raced.endedAt = new Date().toISOString();
+	raced.usage = { turns: 17, toolCalls: 23, input: 84_000, output: 404_000, cost: 0.09, tokens: 488_000 };
+	const report = dispatchReport(raced);
+	assert.match(report, /reviewer\) — stopped/, "the report says stopped");
+	assert.doesNotMatch(report, /— settled/);
+	assert.equal(dispatchGlyph(raced), "◼");
+
+	const normal = createDispatch(state, { runId: run.id, agent: "worker", spec: "x", keepOpen: false });
+	normal.status = "settled";
+	assert.match(dispatchReport(normal), /— settled/, "a real settle still says settled");
 });
 
 await test("worker events read as a conversation", () => {

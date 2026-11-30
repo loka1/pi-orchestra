@@ -134,6 +134,9 @@ export function statusLabel(status: string, since?: string): string {
 }
 
 export function dispatchGlyph(dispatch: Dispatch): string {
+	// A deliberate stop stays "stopped" even when the exit handler set "settled"
+	// first, so the glyph and the report never disagree.
+	if (dispatch.stopReason === "user" && dispatch.status === "settled") return statusGlyph("stopped");
 	return statusGlyph(dispatch.status);
 }
 
@@ -577,7 +580,10 @@ export function workersTable(state: OrchestraState, runId?: string, options: Pag
 export function dispatchReport(dispatch: Dispatch, task?: Task, body?: string): string {
 	const title = task?.title ?? dispatch.spec.split("\n")[0]?.slice(0, 80) ?? dispatch.agent;
 	const lines: string[] = [];
-	lines.push(`${dispatchGlyph(dispatch)} Worker ${shortId(dispatch.id)} (${dispatch.agent}) — ${dispatch.status}`);
+	// A deliberate stop must never read as "settled", even if the exit handler won
+	// the race against the status update.
+	const status = dispatch.status === "settled" && dispatch.stopReason === "user" ? "stopped" : dispatch.status;
+	lines.push(`${dispatchGlyph(dispatch)} Worker ${shortId(dispatch.id)} (${dispatch.agent}) — ${status}`);
 	lines.push(`Task: ${title}`);
 	lines.push(`Model: ${formatModel(dispatch)}`);
 	if (dispatch.error) lines.push(`Error: ${dispatch.error}`);

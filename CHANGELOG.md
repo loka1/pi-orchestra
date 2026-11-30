@@ -56,6 +56,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A stopped worker no longer reports as settled.** `worker_stop` set the status
+  and the stop reason after killing the process, so the exit handler's finalize
+  ran first and the wake-up said "settled" for a deliberate stop. The reason is
+  now recorded before the abort, and the report and glyph treat a `stopReason:
+  "user"` dispatch as `stopped` even if the race is lost.
 - **Page, home/end and top/bottom keys now work in the browser.** Page keys were
   forwarded to `SelectList` and only matched the default binding, `home`/`end`
   were documented but never implemented, and terminals sending modifier variants

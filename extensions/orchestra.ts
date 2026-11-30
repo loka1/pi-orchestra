@@ -623,6 +623,12 @@ function registerCoordinator(pi: ExtensionAPI): void {
 
 	/** Stop a worker from the browser or the command: kill it, free the task, persist. */
 	async function stopDispatchNow(dispatch: Dispatch, note = "Stopped from the browser."): Promise<void> {
+		// Record the reason before the process dies: finalize() runs from the exit
+		// handler and would otherwise classify this as a normal settle and report it
+		// that way in the wake-up.
+		dispatch.stopReason ??= "user";
+		dispatch.stopNote ??= note;
+		dispatch.endedAt ??= nowIso();
 		const worker = runtime.workers.get(dispatch.id);
 		if (worker) {
 			await worker.abort().catch(() => undefined);
@@ -631,8 +637,6 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		}
 		clearBudgetTimers(dispatch.id);
 		runtime.stalled.delete(dispatch.id);
-		dispatch.stopReason ??= "user";
-		dispatch.stopNote ??= note;
 		dispatch.status = "stopped";
 		dispatch.endedAt = nowIso();
 		const task = dispatch.taskId ? runtime.state.tasks[dispatch.taskId] : undefined;
