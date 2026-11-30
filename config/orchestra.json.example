@@ -8,7 +8,13 @@
   "widgetMaxLines": 8,
   "widgetShowSettled": false,
   "providerExtensions": [],
-  "sessionMode": "no-session",
+  "sessionMode": "session",
+  "budgetUsdPerWorker": 2,
+  "budgetUsdPerRun": 10,
+  "budgetMsPerWorker": 1200000,
+  "budgetGraceMs": 60000,
+  "stallMs": 600000,
+  "stallAction": "notify",
   "agents": {
     "reviewer": {
       "provider": "commandcode",

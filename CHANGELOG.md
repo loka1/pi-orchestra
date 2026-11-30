@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
+The toolbox release: a run can now be bounded, repaired, searched and audited
+without leaving the session.
+
+### Added
+
+- **Budgets.** `budgetUsdPerWorker`, `budgetUsdPerRun`, `budgetMsPerWorker`,
+  `budgetGraceMs`, overridable per dispatch (`worker_start budgetUsd=/budgetMs=`)
+  and per run (`run_create budgetUsd=`). Cost is checked on every event; a run
+  over its ceiling stops its workers and refuses new ones. A time budget asks the
+  worker to wrap up first and only then stops it, unlike the hard `timeoutMs`.
+- **Stall watchdog.** `stallMs` (default 10 min) flags a worker that produced no
+  events — distinct from a timeout — as `⚠ stalled 12m` in the widget and status
+  line, with a message; `stallAction: "abort"` stops it.
+- **`worker_resume`.** With `sessionMode: "session"`, a dispatch keeps its pi
+  session id and can be reopened later on the same session (linked with
+  `resumedFrom`, continuation prompt only). `/orchestra resume <id> [msg]`.
+- **Repair dispatch.** `worker_start retryOf=<id>` reuses the failed attempt's
+  spec, agent, tools and model, and leads the prompt with its status, error, last
+  tool and report. `/orchestra retry <id>`.
+- **Broadcast.** `orchestra_send dispatch="*"` and `/orchestra broadcast <msg>`
+  deliver one message to every live worker and report per-worker results.
+- **Transcript search.** `action=search filter=…` and `/orchestra grep <text>` over
+  every `.pi/orchestra/logs/*.jsonl`, with dispatch, line numbers and redacted text.
+- **Metrics and export.** `action=metrics` / the run detail pane show cost, turns,
+  tool calls, tokens, duration and a spend sparkline per worker; `action=export`
+  writes `.pi/orchestra/exports/<runId>.jsonl` (run header, worker rows, timeline
+  points with cumulative cost and turns).
+- **Browser: bulk and sort.** `space` marks rows, `x`/`r`/`c` act on the mark set
+  (stop, retry, copy ids into the editor), `s`/`t` sort by cost/time, and `d` opens
+  the full transcript.
+
+### Changed
+
+- The detail pane tails live: a log pager opens at the end, follows new events and
+  stops following as soon as you scroll (`f` toggles).
+- Stopping a worker from the browser and `worker_stop` share one path, so the task
+  returns to `pending` and its budget timers are cleared either way.
+- `worker_show` reports the last event time, `⚠ stalled since …` and the budgets.
+
 ## [0.2.1] - 2026-11-30
 
 ### Fixed

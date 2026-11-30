@@ -53,6 +53,7 @@ import {
 	resolveExtensions,
 	resolveModelChoice,
 } from "../extensions/lib/providers.ts";
+import { metricsJsonl, metricsTable, runMetrics, sparkline } from "../extensions/lib/metrics.ts";
 import { getPiInvocation } from "../extensions/lib/worker.ts";
 import { DEFAULT_CONFIG, loadConfig, resolveStateDir } from "../extensions/lib/config.ts";
 import { findTemplate, listTemplates, parseTemplate, templateDirs } from "../extensions/lib/templates.ts";
@@ -573,6 +574,41 @@ await test("templates parse into a run and ordered tasks", () => {
 	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
 	assert.equal(findTemplate(cwd, "missing"), undefined);
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("run metrics add up, plot a timeline and export as jsonl", () => {
+	const state = loadState(root);
+	const run = createRun(state, { name: "metrics", budgetUsd: 2 });
+	const task = createTask(state, { runId: run.id, title: "measured task" });
+	const dispatch = createDispatch(state, { runId: run.id, taskId: task.id, agent: "worker", spec: "x", keepOpen: false });
+	dispatch.usage = { turns: 5, toolCalls: 8, input: 1200, output: 400, cost: 0.25 };
+	dispatch.startedAt = "2026-03-01T10:00:00.000Z";
+	dispatch.endedAt = "2026-03-01T10:02:30.000Z";
+	dispatch.status = "settled";
+
+	const metrics = runMetrics(state, run.id);
+	assert.equal(metrics.totals.cost, 0.25);
+	assert.equal(metrics.totals.turns, 5);
+	assert.equal(metrics.totals.wallMs, 150_000);
+	assert.equal(metrics.budgetUsd, 2);
+	assert.equal(metrics.timeline.length, 2, "start and end");
+	assert.equal(metrics.timeline[0]?.kind, "start");
+	assert.equal(metrics.timeline[1]?.cumCost, 0.25);
+	assert.equal(metrics.timeline[1]?.cumTurns, 5);
+	assert.match(metricsTable(metrics), /total: \$0\.250 of \$2\.00 · 5 turns/);
+	assert.match(metricsTable(metrics), /2m30s/);
+
+	assert.equal(sparkline([0, 1, 2]), "▁▅█");
+	assert.equal(sparkline([]), "");
+
+	const parsed = metricsJsonl(metrics)
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+	assert.equal(parsed[0]?.type, "run");
+	assert.equal(parsed[0]?.cost, 0.25);
+	assert.equal(parsed.filter((row) => row.type === "worker").length, 1);
+	assert.equal(parsed.filter((row) => row.type === "point").length, 2);
 });
 
 await test("browse items can be sorted by cost or recency", () => {

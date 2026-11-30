@@ -31,6 +31,7 @@ import { type OrchestraConfig, DEFAULT_CONFIG, loadConfig, resolveStateDir } fro
 import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, activeRun, archiveRuns, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, newId, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
 import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
+import { metricsJsonl, metricsTable, runMetrics } from "./lib/metrics.ts";
 import {
 	browseItems,
 	dispatchGlyph,
@@ -88,6 +89,8 @@ const COORDINATOR_ACTIONS = [
 	"gate_list",
 	"archive",
 	"search",
+	"metrics",
+	"export",
 	"reset",
 ] as const;
 
@@ -1114,6 +1117,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			timeoutMs: Type.Optional(Type.Number()),
 			tailLines: Type.Optional(Type.Number()),
 			keep: Type.Optional(Type.Number({ description: "archive: how many of the newest runs to keep (default 5)." })),
+			format: Type.Optional(
+				StringEnum(["jsonl", "json"] as const, { description: "export: file format (default jsonl)." }),
+			),
 			budgetUsd: Type.Optional(
 				Type.Number({ description: "Cost ceiling in USD for this worker (worker_start) or run (run_create)." }),
 			),
@@ -1465,6 +1471,40 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					return textResult(lines.join("\n"), { query, hits: hits.length });
 				}
 
+				case "metrics": {
+					const run = params.runId
+						? runtime.state.runs[params.runId]
+						: (activeRun(runtime.state) ?? undefined);
+					if (!run) throw new Error("No run to measure. Pass runId or create a run first.");
+					const metrics = runMetrics(runtime.state, run.id);
+					return textResult(metricsTable(metrics), {
+						runId: run.id,
+						cost: metrics.totals.cost,
+						turns: metrics.totals.turns,
+					});
+				}
+
+				case "export": {
+					const run = params.runId
+						? runtime.state.runs[params.runId]
+						: (activeRun(runtime.state) ?? undefined);
+					if (!run) throw new Error("No run to export. Pass runId or create a run first.");
+					const metrics = runMetrics(runtime.state, run.id);
+					const format = (params.format ?? "jsonl").toLowerCase();
+					const paths = storePaths(runtime.root);
+					mkdirSync(paths.exportsDir, { recursive: true });
+					const file = join(paths.exportsDir, `${run.id}.${format === "json" ? "json" : "jsonl"}`);
+					writeFileSync(
+						file,
+						format === "json" ? `${JSON.stringify(metrics, null, 2)}\n` : metricsJsonl(metrics),
+						"utf8",
+					);
+					return textResult(
+						`Exported ${metrics.dispatches.length} workers and ${metrics.timeline.length} timeline points to ${file}.`,
+						{ path: file, format, runId: run.id },
+					);
+				}
+
 				case "archive": {
 					const result = archiveRuns(runtime.root, runtime.state, {
 						keep: params.keep ?? 5,
@@ -1749,7 +1789,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			);
 		} else if (item.kind === "run") {
 			const run = runtime.state.runs[item.id];
-			if (run) lines.push(...runSummary(runtime.state, run).split("\n"));
+			if (run) {
+				lines.push(...runSummary(runtime.state, run).split("\n"));
+				const metrics = runMetrics(runtime.state, run.id);
+				if (metrics.dispatches.length > 0) lines.push("", "## Cost & turns", metricsTable(metrics));
+			}
 		} else if (item.kind === "worker") {
 			lines.push(`status: ${item.status}`, item.meta);
 		}
@@ -2117,6 +2161,34 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					refreshUI(ctx);
 					return;
 				}
+				case "export": {
+					const run = activeRun(runtime.state);
+					if (!run) {
+						notify(ctx, "No active run to export.", "warning");
+						return;
+					}
+					const metrics = runMetrics(runtime.state, run.id);
+					const format = (rest[0] ?? "jsonl").toLowerCase() === "json" ? "json" : "jsonl";
+					const paths = storePaths(runtime.root);
+					mkdirSync(paths.exportsDir, { recursive: true });
+					const file = join(paths.exportsDir, `${run.id}.${format}`);
+					writeFileSync(
+						file,
+						format === "json" ? `${JSON.stringify(metrics, null, 2)}\n` : metricsJsonl(metrics),
+						"utf8",
+					);
+					notify(ctx, `Exported ${run.name} to ${file}`);
+					return;
+				}
+				case "metrics": {
+					const run = activeRun(runtime.state);
+					if (!run) {
+						notify(ctx, "No active run to measure.", "warning");
+						return;
+					}
+					notify(ctx, metricsTable(runMetrics(runtime.state, run.id)));
+					return;
+				}
 				case "broadcast": {
 					const message = arg.trim();
 					if (!message) {
@@ -2193,7 +2265,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				default:
 					notify(
 						ctx,
-						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|resume <id> [msg]|retry <id> [note]|broadcast <msg>|questions|config]",
+						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|resume <id> [msg]|retry <id> [note]|broadcast <msg>|metrics|export [json]|questions|config]",
 						"error",
 					);
 			}

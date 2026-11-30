@@ -11,6 +11,15 @@ The `/orchestra` command is for humans; the model uses the tools.
 /orchestra tasks               task list with readiness and dispatch ids
 /orchestra workers             worker table: status, turns, tools, cost
 /orchestra read <id>           compact transcript of a worker
+/orchestra resume <id> [msg]   reopen the worker's own session (sessionMode: session)
+/orchestra retry <id> [note]   repair a failure: same spec, previous error prepended
+/orchestra broadcast <msg>     one message to every live worker
+/orchestra grep <text>         search every worker transcript (redacted, with line numbers)
+/orchestra metrics             cost/turn table + spend sparkline for the active run
+/orchestra export [json]       write .pi/orchestra/exports/<run>.jsonl
+/orchestra archive [keep]      move finished runs to .pi/orchestra/archive/
+/orchestra templates           list run templates
+/orchestra template <name>     create a run from a template
 /orchestra watch <id>          live transcript in the widget (tail, updates ~2x/s)
 /orchestra unwatch             stop watching
 /orchestra stop <id>           abort and stop a worker
@@ -31,7 +40,7 @@ above the editor is not focusable. Keys and behaviour are in
 |---|---|
 | `orchestra` | Control plane with an `action` parameter (see below). |
 | `orchestra_wait` | Block until dispatch(es) settle, a question arrives, or timeout. |
-| `orchestra_send` | Steer a running worker, or follow-up a settled one. |
+| `orchestra_send` | Steer a running worker, follow-up a settled one, or `dispatch="*"` to message every live worker. |
 | `orchestra_answer` | Answer a blocking question. |
 | `orchestra_ask` | Worker side: ask the coordinator and block. |
 
@@ -45,7 +54,8 @@ above the editor is not focusable. Keys and behaviour are in
 | `task_create` | `title`, `description?`, `agent?`, `deps?` | New task (`ready` when deps are done). |
 | `task_list` | `filter?`, `limit?`, `offset?` | Tasks, paged (default 20) with a `showing 1–20 of 24 — offset=20` footer. |
 | `task_update` | `taskId`, `status` | Force a task status. |
-| `worker_start` | `taskId` or `spec`, `agent?`, `model?`, `thinking?`, `tools?` | Spawns a worker, returns its dispatch id. |
+| `worker_start` | `taskId` or `spec`, `agent?`, `model?`, `thinking?`, `tools?`, `budgetUsd?`, `budgetMs?`, `retryOf?` | Spawns a worker, returns its dispatch id. `retryOf` repairs a failed dispatch with its evidence in the brief. |
+| `worker_resume` | `dispatch`, `message?` | Reopens that worker's own session (requires `sessionMode: "session"`), linked with `resumedFrom`. |
 | `worker_list` | `filter?`, `limit?`, `offset?` | Worker table, paged like `task_list`. |
 | `worker_show` | `dispatch`, `tailLines?` | One worker: spec, usage, transcript. |
 | `worker_read` | `dispatch`, `tailLines?` | Compact transcript from the log. |
@@ -55,6 +65,11 @@ above the editor is not focusable. Keys and behaviour are in
 | `wait` | `dispatch?`, `timeoutMs?` | Same as `orchestra_wait`. |
 | `answer` | `questionId`, `answer` | Same as `orchestra_answer`. |
 | `gate_list` | — | Pending questions. |
+| `search` | `filter`, `runId?`, `limit?` | Greps every worker log; returns dispatch, line number and redacted text. |
+| `metrics` | `runId?` | Per-worker cost/turn table, totals and spend sparkline. |
+| `export` | `runId?`, `format?` (`jsonl`/`json`) | Writes `.pi/orchestra/exports/<runId>.<format>`. |
+| `archive` | `keep?` | Moves all but the newest `keep` runs (default 5) to `.pi/orchestra/archive/`. |
+| `templates` | — | Lists run templates. |
 | `reset` | — | Stop everything, archive `state.json`, start clean. |
 
 ## Example session
