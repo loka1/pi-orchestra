@@ -230,6 +230,8 @@ export function createDispatch(
 		tools?: string[];
 		budgetUsd?: number;
 		budgetMs?: number;
+		timeoutMs?: number;
+		timeoutMode?: "total" | "idle";
 		sessionId?: string;
 		resumedFrom?: string;
 		retryOf?: string;
@@ -251,6 +253,8 @@ export function createDispatch(
 		modelNote: input.modelNote,
 		budgetUsd: input.budgetUsd,
 		budgetMs: input.budgetMs,
+		timeoutMs: input.timeoutMs,
+		timeoutMode: input.timeoutMode,
 		sessionId: input.sessionId,
 		resumedFrom: input.resumedFrom,
 		retryOf: input.retryOf,

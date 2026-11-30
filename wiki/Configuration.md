@@ -16,6 +16,7 @@ file is ignored as a whole, so a typo never stops pi from starting.
   "defaultAgent": "worker",
   "inheritModel": true,
   "timeoutMs": 900000,
+  "timeoutMode": "total",
   "keepOpen": true,
   "notifyOnSettle": true,
   "workerIsolation": true,
@@ -43,7 +44,8 @@ file is ignored as a whole, so a typo never stops pi from starting.
 | `maxConcurrency` | `4` | Maximum simultaneously running workers. `worker_start` refuses to exceed it. |
 | `defaultAgent` | `"worker"` | Agent used when a dispatch names none. |
 | `inheritModel` | `true` | Workers inherit the coordinator's model when the agent names none. |
-| `timeoutMs` | `900000` | Hard limit per worker. On expiry the worker is stopped and marked `timeout`. |
+| `timeoutMs` | `900000` | Hard limit per worker. On expiry the worker is stopped and marked `timeout`. `0` = no limit. |
+| `timeoutMode` | `"total"` | How `timeoutMs` is measured: `"total"` from spawn, or `"idle"` — restarted on every worker event, so only silence that long stops it. |
 | `keepOpen` | `true` | Keep a settled worker alive so `orchestra_send` can hand it follow-up work. `false` reaps it on settle. |
 | `notifyOnSettle` | `true` | Wake the coordinator when a worker settles or asks a question. |
 | `workerIsolation` | `true` | Start workers with `--no-extensions -e <this extension>`: no MCP, no other extensions, no interactive gates, no recursive dispatch. |
@@ -106,3 +108,19 @@ share an id — and in that case it is the *coordinator* that needs the qualifie
 tool (codemode, MCP, a custom provider), set `"workerIsolation": false`. Workers
 then load your full extension stack, and interactive dialogs are auto-cancelled
 because workers are headless.
+
+## Long jobs
+
+The wall-clock limit is the only thing that stops a healthy worker, so raise it for
+overnight runs instead of letting a 15-minute default cut a file in half:
+
+```json
+{ "timeoutMs": 21600000, "timeoutMode": "idle", "stallMs": 1800000, "stallAction": "abort" }
+```
+
+- `timeoutMode: "total"` (default) counts from spawn.
+- `timeoutMode: "idle"` restarts the clock on every event: busy workers are safe,
+  silent ones are stopped after `timeoutMs`.
+- `timeoutMs: 0` disables the limit; `stallMs` remains the safety net.
+- Per dispatch: `worker_start spec="…" timeoutMs=0 timeoutMode=idle`.
+- `budgetMsPerWorker` is separate: it asks the worker to wrap up, then stops it.

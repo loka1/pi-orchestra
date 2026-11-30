@@ -35,6 +35,7 @@ import { readRecords, readTranscript, searchLogs, transcriptText } from "./lib/l
 import { type ChatBlock, chatBlockFromEvent, chatBlocks, chatText } from "./lib/chat.ts";
 import { metricsJsonl, metricsTable, runMetrics, runReport } from "./lib/metrics.ts";
 import { diffReport, gitDiff, gitHead, statText } from "./lib/git.ts";
+import { ORCHESTRA_COMMANDS, completeOrchestraArgument } from "./lib/commands.ts";
 import { planRetry } from "./lib/retry.ts";
 import {
 	browseItems,
@@ -797,6 +798,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		tools?: string[];
 		budgetUsd?: number;
 		budgetMs?: number;
+		timeoutMs?: number;
+		timeoutMode?: "total" | "idle";
 		resumeFrom?: Dispatch;
 		retryOf?: Dispatch;
 		message?: string;
@@ -890,6 +893,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			tools,
 			budgetUsd: input.budgetUsd ?? (runtime.config.budgetUsdPerWorker || undefined),
 			budgetMs: input.budgetMs ?? (runtime.config.budgetMsPerWorker || undefined),
+			// `undefined` means "use the config"; an explicit 0 disables the limit.
+			timeoutMs: input.timeoutMs ?? input.retryOf?.timeoutMs ?? undefined,
+			timeoutMode: input.timeoutMode ?? input.retryOf?.timeoutMode ?? undefined,
 			sessionId,
 			resumedFrom: input.resumeFrom?.id,
 			retryOf: input.retryOf?.id,
@@ -939,7 +945,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				PI_ORCHESTRA_COORDINATOR_PID: String(process.pid),
 			},
 			logPath: logPath(dispatch.id),
-			timeoutMs: runtime.config.timeoutMs,
+			timeoutMs: dispatch.timeoutMs ?? runtime.config.timeoutMs,
+			timeoutMode: dispatch.timeoutMode ?? runtime.config.timeoutMode,
 			onEvent: (event) => {
 				const current = runtime.state.dispatches[dispatch.id];
 				if (!current) return;
@@ -1076,6 +1083,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				tools: current.tools,
 				budgetUsd: current.budgetUsd,
 				budgetMs: current.budgetMs,
+				timeoutMs: current.timeoutMs,
+				timeoutMode: current.timeoutMode,
 				retryOf: current,
 			}).catch((error) => {
 				if (lastCtx) notify(lastCtx, `Retry of ${current.id} failed: ${error instanceof Error ? error.message : String(error)}`, "error");
@@ -1198,12 +1207,13 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		name: "orchestra",
 		label: "Orchestra",
 		description:
-			"Orchestrate worker agents from inside pi. Manage the active run, its tasks and its worker dispatches: start workers, list/inspect/read/stop them, answer their questions, and reset state. Prefer one tool call per action.",
+			"Orchestrate worker agents from inside pi. Manage the active run, its tasks and its worker dispatches: start workers, list/inspect/read/stop them, answer their questions, and reset state. Prefer one tool call per action. Workers run in the background: after starting one you can end your turn and you will be woken when it settles or asks a question.",
 		promptSnippet: "Coordinate pi worker agents: runs, tasks, dispatches, questions",
 		promptGuidelines: [
 			"Use orchestra action=worker_start to start a pi worker agent for a self-contained task; give each worker a complete spec with a definition of done.",
 			"Use orchestra action=worker_list before starting more workers, and keep at most 4 running unless the user asks otherwise.",
-			"Use orchestra_wait instead of polling: it blocks until a worker settles or the timeout fires.",
+			"After worker_start, end your turn instead of blocking: you are woken when a worker settles or asks a question, so the user stays free to work. Use orchestra_wait only when nothing else can proceed (or the user asked you to wait).",
+			"Never poll worker_list in a loop; a single orchestra_wait with a timeout replaces polling.",
 			"Use orchestra_answer when a worker is blocked on a question (see action=gate_list).",
 			"Use orchestra_send to steer a running worker or to give a settled one follow-up work.",
 		],
@@ -1230,7 +1240,15 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					description: "task_update: replace a task's dependencies (cycles and unknown ids are refused).",
 				}),
 			),
-			timeoutMs: Type.Optional(Type.Number()),
+			timeoutMs: Type.Optional(
+				Type.Number({ description: "worker_start: hard limit for this worker in ms (0 = no limit)." }),
+			),
+			timeoutMode: Type.Optional(
+				StringEnum(["total", "idle"], {
+					description:
+						"worker_start: count timeoutMs from spawn (total) or restart it on every event (idle, safe for long jobs).",
+				}),
+			),
 			tailLines: Type.Optional(Type.Number()),
 			keep: Type.Optional(Type.Number({ description: "archive: how many of the newest runs to keep (default 5)." })),
 			format: Type.Optional(
@@ -1423,6 +1441,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						tools: params.tools,
 						budgetUsd: params.budgetUsd,
 						budgetMs: params.budgetMs,
+						timeoutMs: params.timeoutMs,
+						timeoutMode: params.timeoutMode,
 						retryOf: params.retryOf ? requireDispatch(params.retryOf) : undefined,
 						message: params.message,
 						retries: params.retries,
@@ -2126,6 +2146,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					tools: dispatch.tools,
 					budgetUsd: dispatch.budgetUsd,
 					budgetMs: dispatch.budgetMs,
+					timeoutMs: dispatch.timeoutMs,
+					timeoutMode: dispatch.timeoutMode,
 					retryOf: dispatch,
 				});
 				exit("orchestra");
@@ -2143,6 +2165,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					tools: dispatch.tools,
 					budgetUsd: dispatch.budgetUsd,
 					budgetMs: dispatch.budgetMs,
+					timeoutMs: dispatch.timeoutMs,
+					timeoutMode: dispatch.timeoutMode,
 					resumeFrom: dispatch,
 					message: argument || undefined,
 				});
@@ -2382,6 +2406,14 @@ function registerCoordinator(pi: ExtensionAPI): void {
 
 	pi.registerCommand("orchestra", {
 		description: "Show or manage pi-orchestra runs, tasks and workers",
+		getArgumentCompletions: (prefix) =>
+			completeOrchestraArgument(prefix, {
+				state: runtime.ready ? runtime.state : undefined,
+				templates: listTemplates(lastCtx?.cwd ?? runtime.cwd).map((template) => ({
+					name: template.name,
+					tasks: template.tasks.length,
+				})),
+			}),
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			ready(ctx.cwd);
@@ -2769,7 +2801,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				default:
 					notify(
 						ctx,
-						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|resume <id> [msg]|retry <id> [note]|broadcast <msg>|metrics|export [json]|prune [days]|questions|config]",
+						`Usage: /orchestra ${ORCHESTRA_COMMANDS.map((command) =>
+							command.takes === "none" ? command.name : `${command.name} <${command.takes === "free" ? "text" : command.takes === "either" ? "id" : command.takes}>`,
+						).join(" | ")}`,
 						"error",
 					);
 			}

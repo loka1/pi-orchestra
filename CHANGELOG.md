@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-30
+
+### Added
+
+- **Joined worker chat.** `/orchestra join <dispatch>` (or `j` in the browser)
+  opens one worker's conversation full-screen and lets you type into it: a steer
+  while it runs, a follow-up turn once it has settled. Header shows status, model,
+  turns, spend vs budget; `ctrl+t` toggles thinking, `ctrl+o` expands tool output,
+  `ctrl+e` opens the editor, `esc` returns to the browser and `ctrl+g` to your own
+  session. `/stop`, `/retry`, `/resume`, `/diff` work from the composer.
+- `action=chat dispatch=<id> [includeThinking=true]` and `/orchestra chat <id>`
+  render the same conversation as text, for print/RPC modes.
+- `extensions/lib/chat.ts` maps the worker event stream into conversation blocks
+  (brief, assistant, thinking, tool, result, error), folding the dispatch
+  preamble down to its task.
+
+- **`/orchestra` argument completion.** Tab after `/orchestra` completes the
+  subcommand (with a one-line description), and a second tab completes live
+  dispatch, task, run and template ids where a command takes one.
+- **`timeoutMode`.** `"idle"` restarts the worker's wall-clock timer on every
+  event, so a busy worker is never stopped mid-job — only silence for `timeoutMs`
+  is. `timeoutMs: 0` removes the limit, and `worker_start timeoutMs=` /
+  `timeoutMode=` override it per dispatch (repairs and resumes inherit it).
+
+### Changed
+
+- The coordinator is told to **end its turn** after `worker_start` instead of
+  blocking in `orchestra_wait`: it is woken on settle or question, so the user can
+  keep working in the same session. `wait` stays for "nothing else can proceed".
+
+### Fixed
+
+- **Page, home/end and top/bottom keys now work in the browser.** Page keys were
+  forwarded to `SelectList` and only matched the default binding, `home`/`end`
+  were documented but never implemented, and terminals sending modifier variants
+  (`\x1b[5;2~`, `\x1b[6;5~`) did nothing. Both the list and the detail pane now
+  accept `PgUp`/`PgDn` in every common encoding, `Home`/`End`, `g`/`G` and
+  `ctrl+d`/`ctrl+u`.
+
+### Changed
+
+- `j` joins the highlighted worker in the browser; `k`/`j` no longer move the
+  cursor (arrows, page keys, `Home`/`End` and `g`/`G` do).
+
 ## [0.4.0] - 2026-11-30
 
 The review-and-recovery release: a run can now be inspected, repaired and

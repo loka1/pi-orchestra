@@ -99,6 +99,17 @@
   .browse .prefix { width: 16px; color: var(--dim); }
   .browse .state { width: 104px; }
   .browse .keys { margin-top: 10px; color: var(--dim); border-top: 1px solid var(--border); padding-top: 8px; }
+  .join { padding: 14px 20px 16px; font-size: 13.5px; }
+  .join .head { color: var(--text); font-weight: 700; }
+  .join .sub { color: var(--dim); }
+  .join .bar2 { color: var(--dim); border-bottom: 1px solid var(--border); padding: 6px 0 8px; margin-bottom: 8px; }
+  .join .who { color: var(--accent); font-weight: 700; margin-top: 6px; }
+  .join .who.worker { color: var(--green); }
+  .join .said { padding-left: 14px; }
+  .join .tool2 { padding-left: 14px; color: var(--dim); }
+  .join .out { padding-left: 26px; color: var(--dim); }
+  .join .composer { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; color: var(--dim); }
+  .join .keys { margin-top: 6px; color: var(--dim); }
 </style>
 </head>
 <body>
@@ -177,7 +188,37 @@
       <div class="row"><div class="prefix"> </div><div class="state dim">◌ ready</div><div class="line">Budget the review pass</div></div>
       <div class="row"><div class="prefix"> </div><div class="state dim">· pending</div><div class="line">Ship the changelog <span class="dim">· after 2bd90e14c3</span></div></div>
       <div class="row"><div class="prefix"> </div><div class="state ok">✓ done</div><div class="line">Docs for the storage interface</div></div>
-      <div class="keys">↑↓ · ⏎ · space mark(1) · x stop · r retry · c copy · d log · D diff · m msg · s/t · tab · q quit</div>
+      <div class="keys">↑↓ · ⏎ · j join · d log · D diff · space mark(1) · x stop · r retry · c copy · s/t · tab · q</div>
+    </div>
+  </div>
+
+  <div class="term">
+    <div class="bar">
+      <div class="dot r"></div><div class="dot y"></div><div class="dot g"></div>
+      <div class="title">pi — /orchestra join 9c4e7a10bd — ~/work/session-store</div>
+    </div>
+    <div class="join">
+      <div class="row"><div class="line head">⤷ joined 9c4e7a10bd · worker · running</div></div>
+      <div class="row"><div class="line sub"><span class="accent">● running 3m</span> · Port the JSONL backend</div></div>
+      <div class="row"><div class="line sub">claude-sonnet-4-5 · 4 turns · 12 tools · $0.07 of $2.00</div></div>
+      <div class="bar2">12-31/52 · live</div>
+
+      <div class="tool2"><span class="dim">— worker started —</span></div>
+      <div class="who">▶ you</div>
+      <div class="said">Port the JSONL backend to the new SessionStore. Keep the on-disk header format, add migration tests, run the suite.</div>
+
+      <div class="who worker">◆ worker</div>
+      <div class="said">Reading the store and the header codec before touching anything.</div>
+      <div class="tool2">→ <b>read</b> src/store.ts</div>
+      <div class="out">export interface Store { read(key: string): Promise&lt;Row | null&gt; }</div>
+      <div class="tool2">→ <b>bash</b> npm test -- jsonl</div>
+      <div class="out">42 passing · 0 failing</div>
+
+      <div class="who worker">◆ worker</div>
+      <div class="said">The header byte is legacy and unversioned. I'll add a version byte and migrate on read — that keeps old files loadable. Proceeding.</div>
+
+      <div class="composer">❯ keep the legacy reader behind a flag so we can roll back<span class="dim">█</span></div>
+      <div class="keys">enter send · ctrl+e editor · ctrl+t think · ctrl+o tools · ctrl+g main · esc orchestra</div>
     </div>
   </div>
   </div>

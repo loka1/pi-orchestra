@@ -36,6 +36,7 @@ import {
 	setTaskDeps,
 	storePaths,
 } from "../extensions/lib/state.ts";
+import { ORCHESTRA_COMMANDS, completeOrchestraArgument } from "../extensions/lib/commands.ts";
 import { matchesItem, parseFilter } from "../extensions/lib/format.ts";
 import { emptyState } from "../extensions/lib/types.ts";
 import { pendingQuestions, postQuestion, readAnswer, waitForAnswer, writeAnswer } from "../extensions/lib/mail.ts";
@@ -597,6 +598,74 @@ await test("templates parse into a run and ordered tasks", () => {
 	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
 	assert.equal(findTemplate(cwd, "missing"), undefined);
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("/orchestra completes its commands and live ids", () => {
+	const state = emptyState();
+	const run = createRun(state, { name: "smoke", goal: "completions" });
+	const task = createTask(state, { runId: run.id, title: "Port the JSONL backend" });
+	const dispatch = createDispatch(state, { runId: run.id, taskId: task.id, agent: "worker", spec: "port it", keepOpen: true });
+
+	const all = completeOrchestraArgument("");
+	assert.ok(all && all.length === ORCHESTRA_COMMANDS.length, "an empty prefix lists every command");
+	assert.ok(all.every((item) => item.description), "every command describes itself");
+
+	const filtered = completeOrchestraArgument("jo");
+	assert.deepEqual(filtered?.map((item) => item.value), ["join"], "prefixes narrow the list");
+	assert.equal(completeOrchestraArgument("zzz"), null);
+
+	const withSpace = completeOrchestraArgument("join ", { state });
+	assert.ok(withSpace?.some((item) => item.value === dispatch.id), "join completes live dispatch ids");
+	assert.ok(withSpace?.every((item) => item.description), "ids carry a description");
+
+	const partial = completeOrchestraArgument("join disp", { state });
+	assert.ok(partial?.length, "a partial id still matches");
+
+	const strangers = completeOrchestraArgument("join nope", { state });
+	assert.equal(strangers, null, "no match means no popup");
+
+	const open = completeOrchestraArgument("open port", { state });
+	assert.ok(open?.some((item) => item.value === dispatch.id), "open matches on the brief as well as the id");
+
+	const templates = completeOrchestraArgument("template spe", { templates: [{ name: "spec", tasks: 3 }] });
+	assert.deepEqual(templates?.map((item) => item.value), ["spec"], "template names complete");
+	assert.equal(completeOrchestraArgument("status "), null, "commands without arguments suggest nothing");
+	assert.equal(completeOrchestraArgument("grep store"), null, "free text is not completed");
+});
+
+await test("long jobs can disable or idle-extend the wall-clock limit", () => {
+	const dir = mkdtempSync(join(tmpdir(), "orch-cfg-"));
+	// .pi/orchestra.json is project-scoped; the directory has to exist first
+	mkdirSync(join(dir, ".pi"), { recursive: true });
+	writeFileSync(join(dir, ".pi", "orchestra.json"), JSON.stringify({ timeoutMs: 0, timeoutMode: "idle", stallMs: 1800000, stallAction: "abort" }));
+	const { config } = loadConfig(dir);
+	assert.equal(config.timeoutMs, 0, "an explicit 0 disables the limit");
+	assert.equal(config.timeoutMode, "idle");
+	assert.equal(config.stallMs, 1800000);
+	assert.equal(config.stallAction, "abort");
+
+	const project = join(dir, ".pi", "orchestra.json");
+	writeFileSync(project, JSON.stringify({ timeoutMs: 3600000 }));
+	assert.equal(loadConfig(dir).config.timeoutMs, 3600000);
+	assert.equal(loadConfig(dir).config.timeoutMode, "total", "the default stays total");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await test("a dispatch can carry its own timeout override", () => {
+	const state = emptyState();
+	const run = createRun(state, { name: "r", goal: "g", cwd: "/tmp" });
+	const dispatch = createDispatch(state, {
+		runId: run.id,
+		agent: "worker",
+		spec: "long job",
+		keepOpen: false,
+		timeoutMs: 0,
+		timeoutMode: "idle",
+	});
+	assert.equal(dispatch.timeoutMs, 0);
+	assert.equal(dispatch.timeoutMode, "idle");
+	const plain = createDispatch(state, { runId: run.id, agent: "worker", spec: "x", keepOpen: false });
+	assert.equal(plain.timeoutMs, undefined, "undefined means: use the config");
 });
 
 await test("worker events read as a conversation", () => {

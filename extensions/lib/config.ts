@@ -28,8 +28,13 @@ export interface OrchestraConfig {
 	defaultAgent: string;
 	/** Let workers inherit the coordinator's model/thinking when the agent has none. */
 	inheritModel: boolean;
-	/** Hard limit for one worker before it is stopped. */
+	/** Hard limit for one worker before it is stopped (0 = no limit). */
 	timeoutMs: number;
+	/**
+	 * How `timeoutMs` is measured: "total" from spawn (default), or "idle" — the
+	 * timer restarts on every worker event, so only silence that long stops it.
+	 */
+	timeoutMode: "total" | "idle";
 	/** Keep a settled worker's process alive so the user can keep chatting with it. */
 	keepOpen: boolean;
 	/** Wake the coordinator when a worker settles. */
@@ -85,6 +90,7 @@ export const DEFAULT_CONFIG: OrchestraConfig = {
 	defaultAgent: "worker",
 	inheritModel: true,
 	timeoutMs: 15 * 60 * 1000,
+	timeoutMode: "total",
 	keepOpen: false,
 	notifyOnSettle: true,
 	sessionMode: "no-session",
@@ -129,7 +135,8 @@ function coerce(base: OrchestraConfig, patch: Record<string, unknown>): Orchestr
 	}
 	if (typeof patch.defaultAgent === "string" && patch.defaultAgent.trim()) next.defaultAgent = patch.defaultAgent.trim();
 	if (typeof patch.inheritModel === "boolean") next.inheritModel = patch.inheritModel;
-	if (typeof patch.timeoutMs === "number" && patch.timeoutMs > 0) next.timeoutMs = patch.timeoutMs;
+	if (typeof patch.timeoutMs === "number" && patch.timeoutMs >= 0) next.timeoutMs = patch.timeoutMs;
+	if (patch.timeoutMode === "total" || patch.timeoutMode === "idle") next.timeoutMode = patch.timeoutMode;
 	if (typeof patch.keepOpen === "boolean") next.keepOpen = patch.keepOpen;
 	if (typeof patch.notifyOnSettle === "boolean") next.notifyOnSettle = patch.notifyOnSettle;
 	if (typeof patch.workerCommand === "string" && patch.workerCommand.trim()) {

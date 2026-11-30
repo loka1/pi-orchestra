@@ -35,6 +35,8 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
 - One decision for many workers: `orchestra_send dispatch="*"` instead of repeating the message.
 - When a worker ends silently for minutes, `worker_show` shows its last event; `⚠ stalled` in the widget means it produced nothing, which usually means a blocking command — steer it or stop it.
 - Use `action=search filter=…` to find what a worker actually did instead of re-reading whole transcripts; `action=metrics` / `action=export` / `action=report` when the user asks what a run cost or wants something to paste into a PR.
+- After `worker_start`, **end your turn** instead of calling `orchestra_wait`: you are woken when the worker settles or asks a question, so the user can keep working. Reserve `wait` for when nothing else can proceed.
+- `action=chat dispatch=<id>` returns a worker's conversation (brief, replies, tool calls) as text when you need to see what it actually said instead of its summary.
 - `action=diff dispatch=<id>` is the fastest way to check an implementer before accepting its report: it shows the base commit, stat, untracked files and the patch.
 - Lists and the browser accept field filters (`status:failed`, `agent:reviewer`, `cost:>0.1`, `turns:>=8`), so `task_list filter="status:blocked"` beats reading everything.
 - Set `retries` on a task that is expected to be flaky instead of retrying by hand; the repair keeps the failure in its brief. Never set `retries` on something that fails for a real reason — fix the cause first.

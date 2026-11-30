@@ -18,6 +18,9 @@ The `/orchestra` command is for humans; the model uses the tools.
 /orchestra metrics             cost/turn table + spend sparkline for the active run
 /orchestra export [json]       write .pi/orchestra/exports/<run>.jsonl
 /orchestra archive [keep]      move finished runs to .pi/orchestra/archive/
+/orchestra join <id>           joined chat with a worker (type into it)
+                               (tab completes the subcommand, then live ids)
+/orchestra chat <id>           the same conversation as plain text
 /orchestra diff <id>           git diff since that worker started
 /orchestra budget [usd]        show spend, or raise the run's cost ceiling
 /orchestra report              markdown run report → exports/<run>.md
@@ -70,6 +73,7 @@ above the editor is not focusable. Keys and behaviour are in
 | `answer` | `questionId`, `answer` | Same as `orchestra_answer`. |
 | `gate_list` | — | Pending questions. |
 | `search` | `filter`, `runId?`, `limit?` | Greps every worker log; returns dispatch, line number and redacted text. |
+| `chat` | `dispatch`, `includeThinking?` | The worker's conversation as text: brief, replies, thinking, tool calls and results. |
 | `metrics` | `runId?` | Per-worker cost/turn table, totals and spend sparkline. |
 | `export` | `runId?`, `format?` (`jsonl`/`json`) | Writes `.pi/orchestra/exports/<runId>.<format>`. |
 | `diff` | `dispatch`, `tailLines?` | Base commit, stat, untracked files and the patch of what a worker changed. |

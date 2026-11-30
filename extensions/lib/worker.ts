@@ -54,6 +54,12 @@ export interface WorkerOptions {
 	args: string[];
 	logPath?: string;
 	timeoutMs?: number;
+	/**
+	 * How `timeoutMs` is measured. "total" (default) counts from spawn, so a worker
+	 * is stopped that long after it started no matter how busy it is. "idle" re-arms
+	 * on every event, so only silence that long stops it — safe for long jobs.
+	 */
+	timeoutMode?: "total" | "idle";
 	onEvent?: (event: Record<string, unknown>) => void;
 	onSettled?: (info: { aborted: boolean }) => void;
 	onExit?: (info: { code: number | null; signal: NodeJS.Signals | null }) => void;
@@ -157,14 +163,24 @@ export class WorkerProcess {
 			this.options.onExit?.({ code, signal });
 		});
 
-		if (this.options.timeoutMs && this.options.timeoutMs > 0) {
-			this.timeoutTimer = setTimeout(() => {
-				this.aborted = true;
-				this.options.onTimeout?.();
-				void this.stop();
-			}, this.options.timeoutMs);
-			this.timeoutTimer.unref?.();
-		}
+		this.armTimeout();
+	}
+
+	/**
+	 * (Re)start the wall-clock timer. In "idle" mode this is called again on every
+	 * event, so a working worker keeps extending its own deadline.
+	 */
+	private armTimeout(): void {
+		this.clearTimeout();
+		const limit = this.options.timeoutMs ?? 0;
+		if (!(limit > 0)) return;
+		if (this.settled || this.exited) return;
+		this.timeoutTimer = setTimeout(() => {
+			this.aborted = true;
+			this.options.onTimeout?.();
+			void this.stop();
+		}, limit);
+		this.timeoutTimer.unref?.();
 	}
 
 	/** Send the initial (or follow-up) prompt. */
@@ -323,6 +339,7 @@ export class WorkerProcess {
 			return;
 		}
 
+		if (this.options.timeoutMode === "idle") this.armTimeout();
 		this.track(record);
 		this.options.onEvent?.(record);
 	}

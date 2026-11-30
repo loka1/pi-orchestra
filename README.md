@@ -24,12 +24,13 @@ you (coordinator)                    worker (pi --mode rpc)
 
 - **Runs, tasks, dispatches.** Group work into a run, split it into tasks with `deps`, start one worker per task. Task readiness follows its dependencies automatically.
 - **Real isolated workers.** Each worker is `pi --mode rpc` in its own process: own context window, own session log, own tools, own model and thinking level.
-- **Wake-ups instead of polling.** When a worker settles, the coordinator is woken with its report and usage. `orchestra_wait` blocks and returns early if a worker needs an answer.
+- **Wake-ups instead of polling.** When a worker settles or asks a question, the coordinator is woken with its report and usage — you can end the turn and keep working; `orchestra_wait` blocks instead when nothing else can proceed.
 - **Questions and gates.** A worker calls `orchestra_ask`; the coordinator answers with `orchestra_answer`. The question shows up as a message, and a gate is recorded in state.
 - **Steering and follow-ups.** `orchestra_send` steers a running worker mid-task, hands a settled one new work, or broadcasts one decision to every live worker at once.
 - **Resume and repair.** `worker_resume` reopens a worker's own session (no context lost); `worker_start retryOf=<id>` starts a fresh worker with the failed attempt and its evidence in the brief.
 - **Budgets and a stall watchdog.** Cost and wall-clock ceilings per worker and per run, plus detection of a worker that stopped emitting events — distinct from the hard timeout that kills a long task.
 - **Transcript search and metrics.** `action=search` greps every worker log, `/orchestra grep` does the same from the prompt, and `action=export` writes the run's cost/turn timeline as JSONL.
+- **Joinable.** `/orchestra join <id>` (or `j` in the browser) opens one worker's conversation full-screen: what you asked, what it replied, thinking and tool calls, with a composer that steers a live worker or hands a settled one follow-up work. `esc` returns to the browser, `ctrl+g` to your own session.
 - **Reviewable.** Every dispatch records the git commit it started from, so `D` in the browser (or `action=diff`) shows exactly what that worker changed, and `action=report` writes a markdown run report for a PR.
 - **Self-correcting.** Dependency cycles are refused instead of deadlocking a run, `retries` re-dispatches a failed worker with the failure in the brief, and a coordinator restart tells orphaned processes (still alive) apart from lost ones — and can stop them.
 - **Live status.** A compact, width-aware widget ordered by what needs you (questions → running → failed/timeout → ready → settled), plus `/orchestra browse`: a scrollable, searchable list of tasks, workers and runs with detail, message, stop and follow actions.
@@ -89,7 +90,7 @@ cat .pi/orchestra/logs/<dispatch id>.jsonl      # or: /orchestra watch <id>
 
 | Tool | Purpose |
 |---|---|
-| `orchestra` | Control plane: `status`, `run_create`, `run_list`, `run_use`, `task_create`, `task_list`, `task_update`, `worker_start`, `worker_resume`, `worker_list`, `worker_show`, `worker_read`, `worker_stop`, `worker_keep_open`, `worker_send`, `wait`, `answer`, `gate_list`, `search`, `diff`, `metrics`, `report`, `export`, `budget`, `prune`, `archive`, `templates`, `reset`. |
+| `orchestra` | Control plane: `status`, `run_create`, `run_list`, `run_use`, `task_create`, `task_list`, `task_update`, `worker_start`, `worker_resume`, `worker_list`, `worker_show`, `worker_read`, `worker_stop`, `worker_keep_open`, `worker_send`, `wait`, `answer`, `gate_list`, `search`, `chat`, `diff`, `metrics`, `report`, `export`, `budget`, `prune`, `archive`, `templates`, `reset`. |
 | `orchestra_wait` | Block until one dispatch (or every live worker) settles, a question arrives, or the timeout fires. |
 | `orchestra_send` | Steer a running worker, or give a settled worker follow-up work. |
 | `orchestra_answer` | Answer a blocking question (`questionId` comes from a question message or `gate_list`). |
@@ -112,6 +113,8 @@ cat .pi/orchestra/logs/<dispatch id>.jsonl      # or: /orchestra watch <id>
 /orchestra prune [days]        delete archived runs and orphaned logs older than N days
 /orchestra archive [keep]      move finished runs to .pi/orchestra/archive/
 /orchestra open <id>           detail of one task/worker/run (task + transcript)
+/orchestra join <id>           joined chat with a worker (type into it; esc back)
+/orchestra chat <id>           the same conversation as text (print/RPC modes)
 /orchestra find <query>        text search across tasks
 /orchestra status              summary of the active run (tasks + workers + usage)
 /orchestra tasks               task list with readiness and dispatch ids
@@ -145,6 +148,7 @@ RPC modes get the same content as text.
 | `x` | stop the worker, or every marked one (asks first) |
 | `r` | retry the worker, or every marked one (`retryOf`) |
 | `c` | put the marked (or current) dispatch ids in the editor |
+| `j` | join the worker's chat (see below) |
 | `d` | full transcript of the worker, tail-following |
 | `f` | follow the worker in the widget |
 | `o` | make the highlighted run active |
@@ -165,6 +169,74 @@ task whose worker settled never shows a failure glyph, and a timeout keeps its
 The always-on widget is deliberately small: it renders the top
 `widgetMaxLines` rows plus `+N more · /orchestra browse`, and collapses settled
 tasks into a counter unless `widgetShowSettled` is on.
+
+## Working while workers run
+
+Workers are background processes, so the coordinator does not have to sit and wait:
+
+```text
+you ▸ port the storage layer with two workers, then review their diffs
+
+pi  ▸ orchestra action=worker_start spec="…storage interface…"
+    ▸ orchestra action=worker_start spec="…jsonl backend…"
+      Started dispatch_9c4e7a10bd and dispatch_ab12cd34ef.
+      End your turn — you will be woken when they settle.
+```
+
+After starting, ending the turn is the normal move: the extension wakes the
+coordinator (as a follow-up turn) when a worker settles, and immediately when one
+asks a question. You can chat about something else in the meantime, or work in a
+different session — the run lives in `.pi/orchestra/`, not in the conversation.
+
+Use `orchestra_wait timeoutMs=…` only when nothing else can proceed, e.g. before
+a step that needs the result. `wait` also returns when a worker asks a question,
+so one call covers both.
+
+For jobs that outlive a normal working session, raise the ceiling instead of the
+model being killed mid-file:
+
+```json
+{ "timeoutMs": 21600000, "timeoutMode": "idle", "stallMs": 1800000, "stallAction": "abort" }
+```
+
+`timeoutMode: "idle"` restarts the clock on every event: a worker that is reading,
+editing and running commands is never stopped, while silence for `timeoutMs`
+(e.g. 6 h) is. `timeoutMs: 0` removes the wall-clock limit entirely and leaves the
+stall watchdog (`stallMs`) as the only safety net. Both can be set for one
+dispatch: `worker_start spec="…" timeoutMs=0`.
+
+## Joining a worker
+
+`/orchestra join <dispatch>` (or `j` in the browser) replaces the screen with
+that worker's conversation:
+
+```text
+⤷ joined 9c4e7a10bd · worker · running
+● running 3m · 4 turns · 12 tools · $0.07 of $2.00
+commandcode/deepseek-v4.1-flash · live
+
+▶ you
+  Port the JSONL backend, keep the header format.
+◆ worker
+  Reading the store first, then the header codec.
+  → read src/store.ts
+      export interface Store { … }
+  → bash npm test -- jsonl
+      42 passing
+────────────────────────────────────────────────────────────
+message this worker — /help for commands
+enter send · ctrl+e editor · ctrl+t think · ctrl+o tools · ctrl+g main · esc orchestra
+```
+
+Typing sends to that worker, not to the coordinator: a running worker gets a
+steer (delivered after its current tool call), a settled one with `keepOpen`
+gets a follow-up turn in its own context. `/stop`, `/retry`, `/resume`, `/diff`,
+`/open`, `/back` and `/exit` work from the composer; `ctrl+e` opens the full
+editor for a long message.
+
+`esc` (or `q` on an empty composer's first press) goes back to the browser;
+`ctrl+g` returns to your own session. Joining is a view: it changes nothing about
+the worker, its task or the run, and the budget and stall watchdog keep running.
 
 ## Budgets, stalls and repair
 
@@ -320,7 +392,8 @@ Merged from JSON files (project wins over global):
 | `defaultAgent` | `"worker"` | Agent used when a dispatch names none. |
 | `inheritModel` | `true` | Workers inherit the coordinator's model when the agent names none. |
 | `providerExtensions` | `[]` | Extra extension files (or `npm:`/`git:` specs) an isolated worker should load, typically a provider package. Usually discovered automatically. |
-| `timeoutMs` | `900000` | Hard limit per worker; it is stopped (and marked `timeout`) after this. |
+| `timeoutMs` | `900000` | Hard limit per worker; it is stopped (and marked `timeout`) after this. `0` disables it; overridable per dispatch with `worker_start timeoutMs=`. |
+| `timeoutMode` | `"total"` | How `timeoutMs` is measured. `"idle"` restarts the clock on every worker event, so only silence that long stops it — use it for multi-hour jobs. |
 | `keepOpen` | `true` | Keep a settled worker's process alive so `orchestra_send` can talk to it. Set `false` to reap on settle. |
 | `notifyOnSettle` | `true` | Wake the coordinator when a worker settles or asks a question. |
 | `workerIsolation` | `true` | Start workers with `--no-extensions -e <this extension>` (no MCP, no interactive gates). |

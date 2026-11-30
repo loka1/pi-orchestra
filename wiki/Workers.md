@@ -113,3 +113,19 @@ to the attempt budget, and reports when the next attempt starts.
   (`⚠ stalled 12m`), and stopped instead when `stallAction: "abort"`.
 - Output kept for the coordinator: the dispatch report is capped at 4000
   characters; the full log stays on disk.
+
+## Running in the background
+
+A worker is its own process, so the coordinator does not need to block:
+
+1. `orchestra action=worker_start …` returns as soon as the process is up.
+2. End the turn. You are woken with the worker's report (and usage) when it settles,
+   and immediately when it asks a question.
+3. Keep using the session — or another session — while it runs. State lives in
+   `.pi/orchestra/`, so a restart or `/orchestra browse` picks the run up.
+
+`orchestra_wait timeoutMs=…` is for the cases where the next step needs the result:
+it returns on settle, on a question, or on its own timeout, and replaces polling.
+
+For long jobs, see [Configuration](Configuration) — `timeoutMode: "idle"` or
+`timeoutMs: 0` keeps a busy worker alive for as long as it needs.

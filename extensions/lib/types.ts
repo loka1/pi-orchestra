@@ -87,6 +87,10 @@ export interface Dispatch {
 	budgetUsd?: number;
 	/** Wall-clock ceiling that first asks the worker to wrap up, then stops it. */
 	budgetMs?: number;
+	/** Per-dispatch override of `timeoutMs` (0 = no limit). */
+	timeoutMs?: number;
+	/** Per-dispatch override of `timeoutMode`. */
+	timeoutMode?: "total" | "idle";
 	/** pi session id, recorded when `sessionMode` is "session" so it can be resumed. */
 	sessionId?: string;
 	/** Dispatch this one continues (same session). */

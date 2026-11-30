@@ -7,6 +7,7 @@
 - **Questions and gates** — a worker can ask; the coordinator answers and the worker continues.
 - **Durable and local** — one JSON state file and one JSONL log per worker under `.pi/orchestra/`.
 - **Browsable** — a compact widget plus `/orchestra browse`, a searchable list of tasks, workers and runs with detail, bulk actions, live transcripts and sorting.
+- **Joinable** — `/orchestra join <id>` opens one worker's conversation and lets you type into it, then return to the browser (`esc`) or your own session (`ctrl+g`).
 - **Bounded** — cost and wall-clock budgets per worker and per run, a stall watchdog, and `worker_resume` / `retryOf` to continue or repair a worker instead of starting over.
 - **Accountable** — transcript search, per-worker cost/turn metrics, a JSONL export and a markdown report per run, plus a diff of what each worker changed.
 

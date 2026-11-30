@@ -1,6 +1,6 @@
 {
   "name": "@loka1/pi-orchestra",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "description": "Orchestrate pi worker agents from inside pi: runs, tasks, dispatches, wake-ups, questions and gates. No external runtime.",
   "keywords": [

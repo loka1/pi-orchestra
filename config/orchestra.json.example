@@ -3,6 +3,7 @@
   "defaultAgent": "worker",
   "inheritModel": true,
   "timeoutMs": 900000,
+  "timeoutMode": "total",
   "keepOpen": true,
   "notifyOnSettle": true,
   "widgetMaxLines": 8,

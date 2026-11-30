@@ -13,7 +13,7 @@ tasks · workers · runs    / search
   ✗ failed         T1 — Lite tag manager matches the handoff
   ◌ ready          W5 — Compare page
   ✓ 9 settled · 3 timed out — /orchestra browse
-↑↓ · ⏎ · space mark · x stop · r retry · c copy · d log · D diff · m msg · s/t · tab · q quit
+↑↓ · ⏎ · j join · d log · D diff · space mark · x stop · r retry · c copy · s/t · tab · q
 ```
 
 ## Keys
@@ -29,6 +29,7 @@ tasks · workers · runs    / search
 | `esc` | in search: clear it; otherwise close |
 | `tab` | cycle scope: tasks → workers → runs |
 | `enter` | open the detail view |
+| `j` | join the worker's chat (see *Joining*) |
 | `d` | full transcript of the worker, opening at the tail |
 | `D` | diff of what the worker changed since it started |
 | `m` | message the worker (editor prefilled empty) |
@@ -82,6 +83,19 @@ cursor preserved.
 `d` opens the full transcript (up to 5000 entries) and starts at the end. It
 follows the file live while it stays open: `f` toggles following, and scrolling
 pins the view where you left it.
+
+## Joining
+
+`j` (or `/orchestra join <id>`) opens that worker's conversation full-screen:
+your brief, its replies, thinking, tool calls and results, newest at the bottom.
+Typing goes to the worker — a steer while it runs, a follow-up turn once it has
+settled (with `keepOpen`). `/stop`, `/retry`, `/resume`, `/diff`, `/open`,
+`/back` and `/exit` are available in the composer; `ctrl+e` opens the full
+editor, `ctrl+t` toggles thinking, `ctrl+o` expands tool output, `PgUp`/`PgDn`
+and `Home`/`End` scroll (scrolling pauses the tail; `End` resumes it).
+
+Leaving: `esc` returns to the browser, `ctrl+g` to the main session. Joining
+never changes the worker or the run.
 
 ## Bulk actions
 
