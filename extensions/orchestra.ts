@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 
 import { type AgentScope, discoverAgents, findAgent } from "./lib/agents.ts";
 import { type OrchestraConfig, DEFAULT_CONFIG, loadConfig, resolveStateDir } from "./lib/config.ts";
-import { type Dispatch, type Gate, type OrchestraState, type Task, activeRun, archiveRuns, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
+import { type Dispatch, type Gate, type OrchestraState, type Task, activeRun, archiveRuns, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, newId, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
 import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
 import {
@@ -76,6 +76,7 @@ const COORDINATOR_ACTIONS = [
 	"task_list",
 	"task_update",
 	"worker_start",
+	"worker_resume",
 	"worker_list",
 	"worker_show",
 	"worker_read",
@@ -511,9 +512,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		tools?: string[];
 		systemPromptPath?: string;
 		extensions?: string[];
+		sessionId?: string;
 	}): string[] {
 		const args = ["--mode", "rpc"];
 		if (runtime.config.sessionMode === "no-session") args.push("--no-session");
+		else if (input.sessionId) args.push("--session-id", input.sessionId);
 		if (runtime.config.workerIsolation) {
 			// Load this extension only: no MCP servers, no other extensions, no interactive gates.
 			args.push("--no-extensions", "-e", selfExtensionPath());
@@ -707,6 +710,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		tools?: string[];
 		budgetUsd?: number;
 		budgetMs?: number;
+		resumeFrom?: Dispatch;
+		message?: string;
 	}): Promise<{ dispatch: Dispatch; worker: WorkerProcess }> {
 		const cwd = runtime.cwd;
 		const live = liveDispatches(runtime.state, activeRun(runtime.state)?.id);
@@ -725,7 +730,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			task = runtime.state.tasks[input.taskId];
 			if (!task) throw new Error(`Unknown task ${input.taskId}.`);
 			if (task.status === "running") throw new Error(`Task ${task.title} is already running (${task.dispatchId}).`);
-			if (task.status === "done") throw new Error(`Task ${task.title} is already done.`);
+			if (task.status === "done" && !input.resumeFrom) throw new Error(`Task ${task.title} is already done.`);
 			if (task.status === "blocked") throw new Error(`Task ${task.title} is blocked by a failed dependency.`);
 		}
 
@@ -766,8 +771,18 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		const modelNote = picked.note;
 		const extensions = extensionsFor(model);
 
-		const spec = input.spec.trim();
+		const spec = input.spec.trim() || input.resumeFrom?.spec.trim() || "";
 		if (!spec) throw new Error("A worker needs a non-empty spec.");
+
+		// Only a stored session can be reopened; a no-session worker has nothing to resume.
+		if (input.resumeFrom && !input.resumeFrom.sessionId) {
+			throw new Error(
+				`Dispatch ${input.resumeFrom.id} has no stored session (sessionMode was "no-session"). Start a new worker, or set sessionMode: "session" so workers can be resumed.`,
+			);
+		}
+		const sessionId =
+			input.resumeFrom?.sessionId ??
+			(runtime.config.sessionMode === "session" ? `orchestra-${newId("session")}` : undefined);
 
 		const dispatch = createDispatch(runtime.state, {
 			runId: run.id,
@@ -781,8 +796,16 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			tools,
 			budgetUsd: input.budgetUsd ?? (runtime.config.budgetUsdPerWorker || undefined),
 			budgetMs: input.budgetMs ?? (runtime.config.budgetMsPerWorker || undefined),
+			sessionId,
+			resumedFrom: input.resumeFrom?.id,
 			keepOpen: runtime.config.keepOpen,
 		});
+
+		if (input.resumeFrom && task) {
+			task.status = "running";
+			task.dispatchId = dispatch.id;
+			task.updatedAt = nowIso();
+		}
 
 		let systemPromptPath: string | undefined;
 		if (agent.systemPrompt.trim()) {
@@ -800,6 +823,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				tools,
 				systemPromptPath,
 				extensions,
+				sessionId,
 			}),
 			runtime.config.workerCommand,
 		);
@@ -864,7 +888,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		if (worker.pid === undefined) dispatch.pid = undefined;
 		persist();
 
-		const prompt = workerPreamble(dispatch, run.name, cwd, spec);
+		const prompt = input.resumeFrom
+			? resumePreamble(dispatch, run.name, cwd, input.resumeFrom, input.message)
+			: workerPreamble(dispatch, run.name, cwd, spec);
 		try {
 			await worker.prompt(prompt);
 		} catch (error) {
@@ -891,6 +917,29 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			"- If you need a decision that belongs to the orchestrator, call `orchestra_ask` with one focused question. It blocks until the orchestrator answers.",
 			"- Do not start other workers or delegate; report back instead.",
 			"- Finish with a short report: what you changed, evidence (commands and key output), and anything unfinished.",
+		].join("\n");
+	}
+
+	/** Prompt for a resumed session: the context is already there, only the delta matters. */
+	function resumePreamble(
+		dispatch: Dispatch,
+		runName: string,
+		cwd: string,
+		previous: Dispatch,
+		message?: string,
+	): string {
+		return [
+			`You are worker ${dispatch.id} (agent "${dispatch.agent}"), resuming dispatch ${previous.id} in run "${runName}".`,
+			`Your earlier session ended as ${previous.status}${previous.error ? `: ${previous.error}` : ""}. Your context is intact; do not redo finished work.`,
+			`Working directory: ${cwd}`,
+			"",
+			"## Continue with",
+			(message ?? "Continue where you stopped, finish the task, and report what changed.").trim(),
+			"",
+			"## Rules",
+			"- Work autonomously; you own this task until you report back.",
+			"- If you need a decision that belongs to the orchestrator, call `orchestra_ask` with one focused question.",
+			"- Finish with a short report: what you changed, evidence, and anything unfinished.",
 		].join("\n");
 	}
 
@@ -1011,6 +1060,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			),
 			template: Type.Optional(
 				Type.String({ description: "run_create: build the run and its tasks from .pi/orchestra/templates/<name>.md." }),
+			),
+			message: Type.Optional(
+				Type.String({ description: "Message for a resumed worker (worker_resume); defaults to 'continue where you stopped'." }),
 			),
 			filter: Type.Optional(
 				Type.String({ description: "Only rows matching this text (title, id, agent or status). Used by status/task_list/worker_list." }),
@@ -1178,6 +1230,34 @@ function registerCoordinator(pi: ExtensionAPI): void {
 							limit: params.limit,
 							offset: params.offset,
 						}),
+					);
+				}
+
+				case "worker_resume": {
+					const previous = requireDispatch(params.dispatch);
+					const live = runtime.workers.get(previous.id);
+					if (live && !live.settled && !live.exited) {
+						throw new Error(
+							`${previous.id} is still running. Use orchestra_send to steer it, or worker_stop first.`,
+						);
+					}
+					const { dispatch } = await startWorker({
+						ctx,
+						spec: previous.spec,
+						agentName: previous.agent,
+						taskId: previous.taskId,
+						model: previous.model,
+						provider: previous.provider,
+						thinking: previous.thinking,
+						tools: previous.tools,
+						budgetUsd: previous.budgetUsd,
+						budgetMs: previous.budgetMs,
+						resumeFrom: previous,
+						message: params.message,
+					});
+					return textResult(
+						`${dispatchGlyph(dispatch)} Resumed ${previous.id} as ${dispatch.id} (session ${dispatch.sessionId ?? "?"}) model=${formatModel(dispatch)}. Use orchestra_wait; you will be woken when it settles.`,
+						{ dispatchId: dispatch.id, resumedFrom: previous.id },
 					);
 				}
 
@@ -1801,6 +1881,34 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					notify(ctx, `Stopped ${dispatch.id}.`, "info");
 					return;
 				}
+				case "resume": {
+					const [id, ...words] = arg.trim().split(/\s+/);
+					if (!id) {
+						notify(ctx, "Usage: /orchestra resume <dispatch id> [message]", "error");
+						return;
+					}
+					const previous = requireDispatch(id);
+					try {
+						const { dispatch } = await startWorker({
+							ctx,
+							spec: previous.spec,
+							agentName: previous.agent,
+							taskId: previous.taskId,
+							model: previous.model,
+							provider: previous.provider,
+							thinking: previous.thinking,
+							tools: previous.tools,
+							budgetUsd: previous.budgetUsd,
+							budgetMs: previous.budgetMs,
+							resumeFrom: previous,
+							message: words.join(" ") || undefined,
+						});
+						notify(ctx, `Resumed ${previous.id} as ${dispatch.id} (${formatModel(dispatch)}).`, "info");
+					} catch (error) {
+						notify(ctx, error instanceof Error ? error.message : String(error), "error");
+					}
+					return;
+				}
 				case "templates": {
 					const templates = listTemplates(ctx.cwd);
 					notify(
@@ -1890,7 +1998,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				default:
 					notify(
 						ctx,
-						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|questions|config]",
+						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|resume <id> [msg]|questions|config]",
 						"error",
 					);
 			}

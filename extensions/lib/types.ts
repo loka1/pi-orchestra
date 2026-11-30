@@ -82,6 +82,10 @@ export interface Dispatch {
 	budgetUsd?: number;
 	/** Wall-clock ceiling that first asks the worker to wrap up, then stops it. */
 	budgetMs?: number;
+	/** pi session id, recorded when `sessionMode` is "session" so it can be resumed. */
+	sessionId?: string;
+	/** Dispatch this one continues (resume or retry). */
+	resumedFrom?: string;
 	/** Why the coordinator stopped it, as opposed to the worker finishing. */
 	stopReason?: "budget" | "stall" | "user" | "timeout";
 	/** Human-readable explanation of the stop/budget event. */

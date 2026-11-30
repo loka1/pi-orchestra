@@ -158,6 +158,8 @@ export function createDispatch(
 		tools?: string[];
 		budgetUsd?: number;
 		budgetMs?: number;
+		sessionId?: string;
+		resumedFrom?: string;
 		keepOpen: boolean;
 	},
 ): Dispatch {
@@ -173,6 +175,8 @@ export function createDispatch(
 		modelNote: input.modelNote,
 		budgetUsd: input.budgetUsd,
 		budgetMs: input.budgetMs,
+		sessionId: input.sessionId,
+		resumedFrom: input.resumedFrom,
 		lastEventAt: nowIso(),
 		thinking: input.thinking,
 		tools: input.tools,

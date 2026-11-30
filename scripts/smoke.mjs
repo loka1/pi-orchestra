@@ -623,6 +623,33 @@ await test("stalled workers are visible and budget keys load", () => {
 	}
 });
 
+await test("a dispatch records the session it can be resumed from", () => {
+	const state = loadState(root);
+	const run = activeRun(state);
+	const sessionId = "orchestra-session_test";
+	const first = createDispatch(state, {
+		runId: run.id,
+		agent: "worker",
+		spec: "remember PELICAN",
+		sessionId,
+		keepOpen: false,
+	});
+	assert.equal(first.sessionId, sessionId);
+	assert.equal(first.resumedFrom, undefined);
+
+	const resumed = createDispatch(state, {
+		runId: run.id,
+		agent: "worker",
+		spec: first.spec,
+		sessionId,
+		resumedFrom: first.id,
+		keepOpen: false,
+	});
+	assert.equal(resumed.sessionId, sessionId, "resume reuses the same pi session");
+	assert.equal(resumed.resumedFrom, first.id);
+	assert.notEqual(resumed.id, first.id, "resume is a new dispatch");
+});
+
 await test("worker invocation resolves to a runnable command", () => {
 	const invocation = getPiInvocation(["--mode", "rpc", "--no-session"]);
 	assert.ok(invocation.command.length > 0);
