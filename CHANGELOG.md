@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Published to npm.** `@loka1/pi-orchestra@0.5.0` is on the registry
+  (`pi install npm:@loka1/pi-orchestra`), with `repository`/`homepage`/`bugs`
+  metadata linking it back to this repo and the docs site. Tagged releases publish
+  themselves: the release workflow uses `NPM_TOKEN` with `--provenance` and falls
+  back to OIDC trusted publishing when no token is set.
 - **Docs site.** `wiki/` is built into a GitHub Pages site
   (<https://loka1.github.io/pi-orchestra/>) by `docs.yml` on every change:
   `scripts/wiki-site.mjs` rewrites GitHub-wiki `[[Page]]` links to plain markdown

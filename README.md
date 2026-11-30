@@ -1,7 +1,8 @@
 # pi-orchestra
 
 [![loka1 pi packages](https://img.shields.io/badge/loka1-pi%20packages-6e40c9)](https://github.com/loka1?tab=repositories&q=pi-&type=source)
-[![npm](https://img.shields.io/badge/npm-%40loka1%2Fpi--orchestra-cb3837)](https://www.npmjs.com/package/@loka1/pi-orchestra)
+[![npm](https://img.shields.io/npm/v/@loka1/pi-orchestra?label=npm&color=cb3837)](https://www.npmjs.com/package/@loka1/pi-orchestra)
+[![npm downloads](https://img.shields.io/npm/dm/@loka1/pi-orchestra?label=downloads)](https://www.npmjs.com/package/@loka1/pi-orchestra)
 [![release](https://img.shields.io/github/v/release/loka1/pi-orchestra?label=release)](https://github.com/loka1/pi-orchestra/releases)
 [![docs](https://img.shields.io/badge/docs-loka1.github.io%2Fpi--orchestra-6e40c9)](https://loka1.github.io/pi-orchestra/)
 
@@ -42,14 +43,16 @@ you (coordinator)                    worker (pi --mode rpc)
 
 ## Install
 
-As a package (npm or git — `git:` always tracks the repository, `npm:` follows
-[the registry](https://www.npmjs.com/package/@loka1/pi-orchestra)):
+From npm (or from git, which tracks `main` before a version is released):
 
 ```bash
-pi install git:github.com/loka1/pi-orchestra
-# or, once the version is on npm
 pi install npm:@loka1/pi-orchestra
+# or
+pi install git:github.com/loka1/pi-orchestra
 ```
+
+The npm package carries the `repository`, `homepage` and `bugs` links, so its page
+points back here and at the [docs site](https://loka1.github.io/pi-orchestra/).
 
 Every release also ships a tarball asset, if you would rather pin a file:
 
