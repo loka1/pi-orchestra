@@ -67,7 +67,14 @@ import {
 } from "../extensions/lib/providers.ts";
 import { diffReport, gitDiff, gitHead, isCommit } from "../extensions/lib/git.ts";
 import { planRetry } from "../extensions/lib/retry.ts";
-import { metricsJsonl, metricsTable, regressionLine, runMetrics, sparkline } from "../extensions/lib/metrics.ts";
+import {
+	metricsJsonl,
+	metricsTable,
+	regressionLine,
+	runMetrics,
+	runReport,
+	sparkline,
+} from "../extensions/lib/metrics.ts";
 import { getPiInvocation } from "../extensions/lib/worker.ts";
 import { DEFAULT_CONFIG, loadConfig, resolveStateDir } from "../extensions/lib/config.ts";
 import { runSummary } from "../extensions/lib/format.ts";
@@ -589,6 +596,37 @@ await test("templates parse into a run and ordered tasks", () => {
 	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
 	assert.equal(findTemplate(cwd, "missing"), undefined);
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("a run report renders as markdown with tasks, outcome and cost", () => {
+	const state = emptyState();
+	const run = createRun(state, { name: "report demo", goal: "Land the migration", template: "squad" });
+	const task = createTask(state, { runId: run.id, title: "Port the backend" });
+	const dispatch = createDispatch(state, { runId: run.id, taskId: task.id, agent: "worker", spec: "x", keepOpen: false });
+	dispatch.usage = { turns: 3, toolCalls: 4, input: 10, output: 20, cacheRead: 0, cacheWrite: 0, cost: 0.05 };
+	dispatch.status = "settled";
+	dispatch.summary = "Migrated the store; `npm test` passes (42).";
+	dispatch.startedAt = "2026-03-01T10:00:00.000Z";
+	dispatch.endedAt = "2026-03-01T10:01:00.000Z";
+	task.status = "done";
+	const failedTask = createTask(state, { runId: run.id, title: "Add tests" });
+	const failed = createDispatch(state, { runId: run.id, taskId: failedTask.id, agent: "worker", spec: "y", keepOpen: false });
+	failed.status = "failed";
+	failed.error = "tsc: 2 errors";
+
+	const metrics = runMetrics(state, run.id);
+	const md = runReport(state, metrics, { changes: { [dispatch.id]: "src/a.ts | 3 ++" }, notes: ["one question still open"] });
+	assert.match(md, /^# report demo — run report/);
+	assert.match(md, /\*\*Goal:\*\* Land the migration/);
+	assert.match(md, /\| Task \| Status \| Agent \| Dispatch \| Turns \| Cost \|/);
+	assert.match(md, /\| Port the backend \| done \| worker \|/);
+	assert.match(md, /## Outcome/);
+	assert.match(md, /Migrated the store/);
+	assert.match(md, /## Failures[\s\S]*tsc: 2 errors/);
+	assert.match(md, /## Changes[\s\S]*src\/a\.ts \| 3 \+\+/);
+	assert.match(md, /## Notes[\s\S]*one question still open/);
+	assert.match(md, /Cost:\*\* \$0\.05/);
+	assert.doesNotMatch(md, /\n{3,}/, "no runs of blank lines");
 });
 
 await test("ask-mode budgets pause the run instead of killing it", () => {

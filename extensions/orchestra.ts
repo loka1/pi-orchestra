@@ -32,7 +32,7 @@ import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, act
 	reconcileOrphans, setTaskDeps, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
 import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
-import { metricsJsonl, metricsTable, regressionLine, runMetrics } from "./lib/metrics.ts";
+import { metricsJsonl, metricsTable, runMetrics, runReport } from "./lib/metrics.ts";
 import { diffReport, gitDiff, gitHead } from "./lib/git.ts";
 import { planRetry } from "./lib/retry.ts";
 import {
@@ -97,6 +97,7 @@ const COORDINATOR_ACTIONS = [
 	"prune",
 	"diff",
 	"budget",
+	"report",
 	"reset",
 ] as const;
 
@@ -645,6 +646,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		void stopDispatch(
 			dispatch,
 			"budget",
+	"report",
 			`Cost budget exceeded for ${dispatch.id}: $${dispatch.usage.cost.toFixed(4)} > $${budget.toFixed(2)}.`,
 		);
 	}
@@ -673,6 +675,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					void stopDispatch(
 						latest,
 						"budget",
+	"report",
 						`Time budget exceeded for ${dispatch.id}: still running after ${Math.round((budgetMs + grace) / 1000)}s.`,
 					);
 				}
@@ -1219,7 +1222,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			tailLines: Type.Optional(Type.Number()),
 			keep: Type.Optional(Type.Number({ description: "archive: how many of the newest runs to keep (default 5)." })),
 			format: Type.Optional(
-				StringEnum(["jsonl", "json"] as const, { description: "export: file format (default jsonl)." }),
+				StringEnum(["jsonl", "json", "md"] as const, {
+					description: "export: file format (default jsonl); report: md writes exports/<runId>.md.",
+				}),
 			),
 			days: Type.Optional(
 				Type.Number({ description: "prune: delete archived runs and orphaned files older than this many days (default 30)." }),
@@ -1614,6 +1619,27 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						diffReport(summary, `dispatch ${dispatch.id} (${dispatch.agent}, ${dispatch.status})`),
 						{ dispatchId: dispatch.id, baseCommit: base, files: summary?.files ?? [] },
 					);
+				}
+
+				case "report": {
+					const run = params.runId ? runtime.state.runs[params.runId] : (activeRun(runtime.state) ?? undefined);
+					if (!run) throw new Error("No run to report on. Pass runId or create a run first.");
+					const metrics = runMetrics(runtime.state, run.id);
+					const changes: Record<string, string> = {};
+					for (const dispatch of listDispatches(runtime.state, run.id)) {
+						if (!dispatch.baseCommit) continue;
+						const summary = gitDiff(ctx.cwd, dispatch.baseCommit, { maxLines: 0 });
+						if (summary && summary.files.length > 0) changes[dispatch.id] = summary.stat;
+					}
+					const text = runReport(runtime.state, metrics, { changes });
+					if (params.format === "md" || params.format === undefined) {
+						const paths = storePaths(runtime.root);
+						mkdirSync(paths.exportsDir, { recursive: true });
+						const file = join(paths.exportsDir, `${run.id}.md`);
+						writeFileSync(file, text, "utf8");
+						return textResult(`${text}\n\n_written to ${file}_`, { path: file, runId: run.id });
+					}
+					return textResult(text, { runId: run.id });
 				}
 
 				case "budget": {
@@ -2440,6 +2466,28 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					return;
 				}
 
+				case "report": {
+					const run = activeRun(runtime.state);
+					if (!run) {
+						notify(ctx, "No active run to report on.", "warning");
+						return;
+					}
+					const metrics = runMetrics(runtime.state, run.id);
+					const changes: Record<string, string> = {};
+					for (const dispatch of listDispatches(runtime.state, run.id)) {
+						if (!dispatch.baseCommit) continue;
+						const summary = gitDiff(ctx.cwd, dispatch.baseCommit, { maxLines: 0 });
+						if (summary && summary.files.length > 0) changes[dispatch.id] = summary.stat;
+					}
+					const text = runReport(runtime.state, metrics, { changes });
+					const paths = storePaths(runtime.root);
+					mkdirSync(paths.exportsDir, { recursive: true });
+					const file = join(paths.exportsDir, `${run.id}.md`);
+					writeFileSync(file, text, "utf8");
+					notify(ctx, text, undefined);
+					notify(ctx, `Report written to ${file}`);
+					return;
+				}
 				case "budget": {
 					const run = activeRun(runtime.state);
 					if (!run) {
