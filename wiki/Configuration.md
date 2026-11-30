@@ -109,14 +109,10 @@ tool (codemode, MCP, a custom provider), set `"workerIsolation": false`. Workers
 then load your full extension stack, and interactive dialogs are auto-cancelled
 because workers are headless.
 
-## Long jobs
+## Long jobs (overnight)
 
 The wall-clock limit is the only thing that stops a healthy worker, so raise it for
-overnight runs instead of letting a 15-minute default cut a file in half:
-
-```json
-{ "timeoutMs": 21600000, "timeoutMode": "idle", "stallMs": 1800000, "stallAction": "abort" }
-```
+overnight runs instead of letting a 15-minute default cut a file in half.
 
 - `timeoutMode: "total"` (default) counts from spawn.
 - `timeoutMode: "idle"` restarts the clock on every event: busy workers are safe,
@@ -124,3 +120,28 @@ overnight runs instead of letting a 15-minute default cut a file in half:
 - `timeoutMs: 0` disables the limit; `stallMs` remains the safety net.
 - Per dispatch: `worker_start spec="…" timeoutMs=0 timeoutMode=idle`.
 - `budgetMsPerWorker` is separate: it asks the worker to wrap up, then stops it.
+- `stallMs` becomes the safety net once the wall-clock limit is off; `"abort"` stops
+  it, `"notify"` only reports `⚠ stalled`.
+- `sessionMode: "session"` records the pi session, so `/orchestra resume <id>` can
+  continue a worker after a crash or a killed coordinator; a live process that
+  outlived the coordinator shows as `⚡ orphaned` and is still stoppable.
+- `retries: 1` repairs a failure automatically, with the previous error in the brief.
+- `budgetAction: "ask"` pauses new dispatches at the run ceiling instead of killing
+  running ones; lift it with `/orchestra budget <usd>`.
+
+A complete overnight config:
+
+```json
+{
+  "timeoutMs": 0,
+  "timeoutMode": "idle",
+  "stallMs": 3600000,
+  "stallAction": "notify",
+  "budgetUsdPerWorker": 5,
+  "budgetUsdPerRun": 40,
+  "budgetAction": "ask",
+  "retries": 1,
+  "keepOpen": true,
+  "sessionMode": "session"
+}
+```

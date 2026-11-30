@@ -25,6 +25,8 @@ The `/orchestra` command is for humans; the model uses the tools.
 /orchestra budget [usd]        show spend, or raise the run's cost ceiling
 /orchestra report              markdown run report → exports/<run>.md
 /orchestra prune [days]        delete archived runs and orphaned logs older than N days
+/orchestra runs                list runs, newest first (→ marks the active one)
+/orchestra use <run>           make a run the active one
 /orchestra templates           list run templates
 /orchestra template <name>     create a run from a template
 /orchestra watch <id>          live transcript in the widget (tail, updates ~2x/s)
@@ -32,9 +34,19 @@ The `/orchestra` command is for humans; the model uses the tools.
 /orchestra stop <id>           abort and stop a worker
 /orchestra questions           pending questions/gates
 /orchestra config              state dir, config sources, effective config
+/orchestra back                leave a joined chat (same as esc/ctrl+g)
 ```
 
 `<id>` may be a full dispatch id (`dispatch_ab12cd34ef`) or a unique suffix.
+
+## Completion
+
+Pressing `tab` after `/orchestra` completes the subcommand (each with its one-line
+description); after a space it completes the live argument — dispatch ids for
+`join`, `chat`, `read`, `watch`, `stop`, `retry`, `resume`, `diff`; dispatch or
+task ids for `open`; run ids for `use`; template names for `template`. The
+match is on the id, the status/model column and the row's title, so
+`/orchestra join port<TAB>` finds the worker that is porting something.
 
 `/orchestra browse` is the only surface that takes keyboard input: the widget
 above the editor is not focusable. Keys and behaviour are in
@@ -94,10 +106,15 @@ orchestra action=task_create title="Extract storage interface"
 orchestra action=task_create title="Port the JSONL backend" deps=["<task 1>"]
 orchestra action=task_create title="Add migration tests" deps=["<task 2>"]
 orchestra action=worker_start taskId="<task 1>"
-orchestra_wait timeoutMs=600000
+# end the turn here — the worker runs in the background
 ... wake-up: worker settled, report + usage ...
 orchestra action=worker_start taskId="<task 2>"
+orchestra_wait timeoutMs=600000        # only when the next step needs the result
 ```
+
+A `worker_start` returns as soon as the process is up, so independent workers can
+be started in a single turn. `orchestra_wait` is the explicit block; it returns on
+settle, on a question, or on its own timeout.
 
 ## Reading output
 

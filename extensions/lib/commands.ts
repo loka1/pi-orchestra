@@ -34,6 +34,8 @@ export const ORCHESTRA_COMMANDS: OrchestraCommand[] = [
 	{ name: "diff", description: "git diff since that worker started", takes: "dispatch" },
 	{ name: "find", description: "Filter tasks, workers and runs", takes: "free" },
 	{ name: "grep", description: "Search every worker transcript", takes: "free" },
+	{ name: "runs", description: "List runs, newest first", takes: "none" },
+	{ name: "use", description: "Make a run the active one", takes: "run" },
 	{ name: "templates", description: "List run templates", takes: "none" },
 	{ name: "template", description: "Start a run from a template", takes: "template" },
 	{ name: "broadcast", description: "Message every live worker", takes: "free" },

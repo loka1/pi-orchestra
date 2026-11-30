@@ -1911,6 +1911,15 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		throw new Error(`Unknown dispatch "${id}". Use action=worker_list.`);
 	}
 
+	/** A run by full id or unique suffix, for `/orchestra use`. */
+	function findRun(state: OrchestraState, id: string): Run | undefined {
+		const exact = state.runs[id];
+		if (exact) return exact;
+		const matches = Object.values(state.runs).filter((run) => run.id.endsWith(id));
+		if (matches.length > 1) throw new Error(`Ambiguous run suffix "${id}". Use the full id.`);
+		return matches[0];
+	}
+
 	function resolveWaitTargets(id?: string): string[] {
 		if (id) return [requireDispatch(id).id];
 		return liveDispatches(runtime.state, activeRun(runtime.state)?.id).map((dispatch) => dispatch.id);
@@ -2129,7 +2138,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 	): Promise<string | undefined> {
 		switch (command) {
 			case "help":
-				return "/stop /retry /resume /diff /open /back /exit /thinking /tools";
+				return "commands: /stop /retry /resume /diff /open /back (to the list) /exit (to your session) — ctrl+t thinking, ctrl+o tool output, ctrl+e editor";
 			case "stop": {
 				await stopDispatchNow(dispatch, "Stopped from the joined chat.");
 				return "stopped the worker";
@@ -2182,9 +2191,13 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				exit("orchestra");
 				return undefined;
 			}
-			case "back":
+			case "back": {
+				// /back returns to the list you came from; /exit leaves orchestra entirely.
+				exit("orchestra");
+				return undefined;
+			}
 			case "exit": {
-				exit(command === "back" ? "main" : "orchestra");
+				exit("main");
 				return undefined;
 			}
 			default:
@@ -2559,6 +2572,35 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					} catch (error) {
 						notify(ctx, error instanceof Error ? error.message : String(error), "error");
 					}
+					return;
+				}
+				case "runs": {
+					const runs = Object.values(runtime.state.runs).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+					notify(
+						ctx,
+						runs.length === 0
+							? "No runs yet. Ask the model to start one, or create a task."
+							: runs
+									.map((run) => {
+										const marker = run.id === runtime.state.activeRunId ? "→" : " ";
+										const counts = Object.values(runtime.state.tasks).filter((task) => task.runId === run.id).length;
+										return `${marker} ${shortId(run.id)} ${run.status.padEnd(9)} ${run.name ?? run.goal ?? ""} · ${counts} task(s)${run.budgetPaused ? " · ⏸ budget paused" : ""}`;
+									})
+									.join("\n"),
+					);
+					return;
+				}
+				case "use": {
+					const runId = arg.trim();
+					const run = runId ? findRun(runtime.state, runId) : undefined;
+					if (!run) {
+						notify(ctx, runId ? `Unknown run ${runId} — /orchestra runs lists them.` : "Usage: /orchestra use <run id>", "error");
+						return;
+					}
+					runtime.state.activeRunId = run.id;
+					persist();
+					refreshUI(ctx);
+					notify(ctx, `Active run is now ${run.id}${run.name ? ` — ${run.name}` : ""}.`);
 					return;
 				}
 				case "templates": {

@@ -627,6 +627,10 @@ await test("/orchestra completes its commands and live ids", () => {
 	const open = completeOrchestraArgument("open port", { state });
 	assert.ok(open?.some((item) => item.value === dispatch.id), "open matches on the brief as well as the id");
 
+	const runs = completeOrchestraArgument("use ", { state });
+	assert.ok(runs?.some((item) => item.value === run.id), "use completes run ids");
+	assert.equal(completeOrchestraArgument("use", { state })?.length, 1);
+
 	const templates = completeOrchestraArgument("template spe", { templates: [{ name: "spec", tasks: 3 }] });
 	assert.deepEqual(templates?.map((item) => item.value), ["spec"], "template names complete");
 	assert.equal(completeOrchestraArgument("status "), null, "commands without arguments suggest nothing");
@@ -644,10 +648,15 @@ await test("long jobs can disable or idle-extend the wall-clock limit", () => {
 	assert.equal(config.stallMs, 1800000);
 	assert.equal(config.stallAction, "abort");
 
+	// Whatever the machine's global config says, an omitted key keeps the inherited value.
+	const inherited = loadConfig(dir).config.timeoutMode;
 	const project = join(dir, ".pi", "orchestra.json");
 	writeFileSync(project, JSON.stringify({ timeoutMs: 3600000 }));
 	assert.equal(loadConfig(dir).config.timeoutMs, 3600000);
-	assert.equal(loadConfig(dir).config.timeoutMode, "total", "the default stays total");
+	assert.equal(loadConfig(dir).config.timeoutMode, inherited, "omitted keys inherit instead of resetting");
+
+	writeFileSync(project, JSON.stringify({ timeoutMode: "total" }));
+	assert.equal(loadConfig(dir).config.timeoutMode, "total", "the project can pin total again");
 	rmSync(dir, { recursive: true, force: true });
 });
 

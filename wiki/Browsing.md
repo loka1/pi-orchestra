@@ -20,9 +20,10 @@ tasks · workers · runs    / search
 
 | Key | Action |
 | --- | --- |
-| `↑` `↓` / `j` `k` | move the cursor |
+| `↑` `↓` | move the cursor (one row) |
 | `PgUp` `PgDn` | page |
-| `home` `end` | first / last row |
+| `home` `end`, `g` `G` | first / last row |
+| `ctrl+d` `ctrl+u` | half page down / up |
 | `/` | search: typing filters live (field terms supported, see below) |
 | `space` | mark the row (▣); bulk actions then apply to every mark |
 | `s` / `t` | sort by cost / by time (default: urgency) |
@@ -90,9 +91,10 @@ pins the view where you left it.
 your brief, its replies, thinking, tool calls and results, newest at the bottom.
 Typing goes to the worker — a steer while it runs, a follow-up turn once it has
 settled (with `keepOpen`). `/stop`, `/retry`, `/resume`, `/diff`, `/open`,
-`/back` and `/exit` are available in the composer; `ctrl+e` opens the full
-editor, `ctrl+t` toggles thinking, `ctrl+o` expands tool output, `PgUp`/`PgDn`
-and `Home`/`End` scroll (scrolling pauses the tail; `End` resumes it).
+`/back` and `/exit` are available in the composer (`/back` returns to the list,
+`/exit` to your own session); `ctrl+e` opens the full editor, `ctrl+t` toggles
+thinking, `ctrl+o` expands tool output, `PgUp`/`PgDn` and `Home`/`End` scroll
+(scrolling pauses the tail; `End` resumes it), `enter` sends.
 
 Leaving: `esc` returns to the browser, `ctrl+g` to the main session. Joining
 never changes the worker or the run.

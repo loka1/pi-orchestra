@@ -123,8 +123,12 @@ cat .pi/orchestra/logs/<dispatch id>.jsonl      # or: /orchestra watch <id>
 /orchestra watch <id>          live transcript in the widget (tail)
 /orchestra unwatch             stop watching
 /orchestra stop <id>           abort and stop a worker
+/orchestra runs                runs, newest first (→ = active)
+/orchestra use <id>            make a run the active one
+/orchestra templates           run templates (/orchestra template <name> to start one)
 /orchestra questions           pending questions/gates
 /orchestra config              state dir, config sources, effective config
+/orchestra back                leave a joined chat (inside the composer: /back, /exit)
 ```
 
 ## Browsing
@@ -135,8 +139,8 @@ RPC modes get the same content as text.
 
 | Key | Action |
 | --- | --- |
-| `↑` `↓` / `j` `k` | move |
-| `PgUp` `PgDn`, `home` `end` | page / jump |
+| `↑` `↓` | move |
+| `PgUp` `PgDn`, `home` `end`, `g` `G` | page, first/last row (`ctrl+d`/`ctrl+u` = half page) |
 | `/`, then type | fuzzy search over title, id, agent, meta and status |
 | `space` | mark the row (▣) for bulk actions |
 | `D` | diff of what that worker changed since it started |
@@ -205,6 +209,37 @@ editing and running commands is never stopped, while silence for `timeoutMs`
 stall watchdog (`stallMs`) as the only safety net. Both can be set for one
 dispatch: `worker_start spec="…" timeoutMs=0`.
 
+### Running overnight
+
+The settings that matter when nobody is watching, in `~/.pi/agent/orchestra.json`:
+
+```json
+{
+  "timeoutMs": 0,
+  "timeoutMode": "idle",
+  "stallMs": 3600000,
+  "stallAction": "notify",
+  "budgetUsdPerWorker": 5,
+  "budgetUsdPerRun": 40,
+  "budgetAction": "ask",
+  "retries": 1,
+  "keepOpen": true,
+  "sessionMode": "session"
+}
+```
+
+- `timeoutMs: 0` (or a large idle value) means a long task is never cut in half.
+- `stallMs` is then the safety net: an hour with no event is reported in the
+  widget and in `/orchestra status`; `stallAction: "abort"` also stops it.
+- Cost ceilings still apply — `budgetAction: "ask"` pauses new dispatches at the
+  run ceiling instead of killing the ones that are running.
+- `sessionMode: "session"` records each worker's pi session, so a crash or a
+  killed coordinator can be recovered with `/orchestra resume <id>` instead of
+  redoing the task. A live process that outlived the coordinator shows as
+  `⚡ orphaned` and can still be stopped or resumed.
+- `retries: 1` repairs a failure automatically before you wake up; the retry
+  prompt carries the old error.
+
 ## Joining a worker
 
 `/orchestra join <dispatch>` (or `j` in the browser) replaces the screen with
@@ -230,13 +265,13 @@ enter send · ctrl+e editor · ctrl+t think · ctrl+o tools · ctrl+g main · es
 
 Typing sends to that worker, not to the coordinator: a running worker gets a
 steer (delivered after its current tool call), a settled one with `keepOpen`
-gets a follow-up turn in its own context. `/stop`, `/retry`, `/resume`, `/diff`,
-`/open`, `/back` and `/exit` work from the composer; `ctrl+e` opens the full
-editor for a long message.
+gets a follow-up turn in its own context. Composer commands: `/stop`, `/retry`,
+`/resume`, `/diff`, `/open` and `/back` (return to the list), `/exit` (your own
+session), `/help`; `ctrl+e` opens the full editor for a long message.
 
-`esc` (or `q` on an empty composer's first press) goes back to the browser;
-`ctrl+g` returns to your own session. Joining is a view: it changes nothing about
-the worker, its task or the run, and the budget and stall watchdog keep running.
+`esc` clears a draft, then goes back to the browser; `ctrl+g` returns to your own
+session. Joining is a view: it changes nothing about the worker, its task or the
+run, and the budget and stall watchdog keep running.
 
 ## Budgets, stalls and repair
 

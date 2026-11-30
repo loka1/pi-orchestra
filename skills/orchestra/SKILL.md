@@ -13,7 +13,7 @@ A worker is a separate `pi` process started by the `orchestra` tool. It has its 
 
 1. `orchestra action=run_create` once per body of work (name + goal). Everything else lives in that run.
 2. `orchestra action=task_create` for each unit, with `deps` when one needs another's output.
-3. `orchestra action=worker_start taskId=…` (or `spec="…"` for a one-off). Start independent workers in **one** assistant turn, then call `orchestra_wait` — do not poll.
+3. `orchestra action=worker_start taskId=…` (or `spec="…"` for a one-off). Start independent workers in **one** assistant turn, then **end your turn** — a settle or a question wakes you. Only call `orchestra_wait` when the next step cannot proceed without the result.
 4. When a worker settles you get a message with its report and usage. Read the evidence; rerun a check only for a gap or a contradiction.
 5. Use `orchestra_send` to steer a running worker or to give a settled one follow-up work. Use `orchestra_answer` when a worker is blocked on a question.
 6. Report to the user per task: outcome, evidence, open blockers.
@@ -24,9 +24,10 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
 
 ## Rules
 
-- **Never poll** with `sleep` loops or repeated `worker_list` calls. `orchestra_wait` blocks; otherwise Orca-style wake-ups arrive as messages.
+- **Never poll** with `sleep` loops or repeated `worker_list` calls. Workers run in the background: you get woken with the report, and a question wakes you immediately. `orchestra_wait` is the explicit block, not the default.
 - Keep **at most 4** workers running unless the user asks for more (`maxConcurrency`).
 - Do not delegate the *decision* to a worker. Workers implement and report; you decide.
+- The user can join a worker themselves with `/orchestra join <id>` (or `j` in the browser) and type into it; that is a view, so it never changes the dispatch. Your own equivalent for reading one is `action=chat dispatch=<id>`.
 - Watch the run with `/orchestra browse` (tasks/workers/runs, search, detail, message/stop/follow) and keep the widget small with `widgetMaxLines`. For your own view use `task_list`/`worker_list` with `filter`, `limit` and `offset` instead of dumping every row.
 - A worker owns its task while it runs. Do not edit the same files it is editing.
 - `worker_stop` is for abandoned work. A stopped task returns to `pending` and can be dispatched again.
@@ -37,6 +38,7 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
 - Use `action=search filter=…` to find what a worker actually did instead of re-reading whole transcripts; `action=metrics` / `action=export` / `action=report` when the user asks what a run cost or wants something to paste into a PR.
 - After `worker_start`, **end your turn** instead of calling `orchestra_wait`: you are woken when the worker settles or asks a question, so the user can keep working. Reserve `wait` for when nothing else can proceed.
 - `action=chat dispatch=<id>` returns a worker's conversation (brief, replies, tool calls) as text when you need to see what it actually said instead of its summary.
+- `worker_start timeoutMs=` / `timeoutMode=` set the wall-clock limit per dispatch: `timeoutMode: "idle"` restarts the clock on every event (safe for jobs that run for hours), `timeoutMs=0` removes it and leaves `stallMs` as the safety net. Never let a worker die mid-file because of a short total limit.
 - `action=diff dispatch=<id>` is the fastest way to check an implementer before accepting its report: it shows the base commit, stat, untracked files and the patch.
 - Lists and the browser accept field filters (`status:failed`, `agent:reviewer`, `cost:>0.1`, `turns:>=8`), so `task_list filter="status:blocked"` beats reading everything.
 - Set `retries` on a task that is expected to be flaky instead of retrying by hand; the repair keeps the failure in its brief. Never set `retries` on something that fails for a real reason — fix the cause first.

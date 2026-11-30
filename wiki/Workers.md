@@ -105,7 +105,9 @@ to the attempt budget, and reports when the next attempt starts.
 ## Limits
 
 - `maxConcurrency` running workers (default 4).
-- `timeoutMs` per worker (default 15 minutes) — a hard kill.
+- `timeoutMs` per worker (default 15 minutes) — a hard kill, measured from spawn
+  in `timeoutMode: "total"` (default), or from the worker's last event in
+  `"idle"`. `0` disables it; `worker_start timeoutMs=` overrides it per dispatch.
 - `budgetMsPerWorker` — a soft deadline: the worker is asked to wrap up, then
   stopped after `budgetGraceMs`.
 - `budgetUsdPerWorker` / `budgetUsdPerRun` — cost ceilings checked on every event.
