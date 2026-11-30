@@ -1516,13 +1516,29 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		promptSnippet: "Message a worker agent (steer or follow-up)",
 		promptGuidelines: ["Use orchestra_send to correct a running worker or to hand a settled worker follow-up work."],
 		parameters: Type.Object({
-			dispatch: Type.String({ description: "Dispatch id." }),
+			dispatch: Type.String({ description: "Dispatch id, or \"*\" to message every live worker." }),
 			message: Type.String({ description: "What to tell the worker." }),
 			mode: Type.Optional(StringEnum(["steer", "followUp"] as const)),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			lastCtx = ctx;
 			ready(ctx.cwd);
+			if (params.dispatch.trim() === "*") {
+				const targets = liveDispatches(runtime.state, activeRun(runtime.state)?.id);
+				if (targets.length === 0) return textResult("No live workers to broadcast to.");
+				const lines: string[] = [];
+				for (const target of targets) {
+					try {
+						await sendToWorker(target, params.message, ctx, params.mode);
+						lines.push(`✓ ${shortId(target.id)} ${target.agent}`);
+					} catch (error) {
+						lines.push(`✗ ${shortId(target.id)} ${target.agent}: ${error instanceof Error ? error.message : String(error)}`);
+					}
+				}
+				return textResult(`Broadcast to ${targets.length} worker(s):\n${lines.join("\n")}`, {
+					dispatches: targets.map((target) => target.id),
+				});
+			}
 			const dispatch = requireDispatch(params.dispatch);
 			return sendToWorker(dispatch, params.message, ctx, params.mode);
 		},
@@ -2016,6 +2032,29 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					refreshUI(ctx);
 					return;
 				}
+				case "broadcast": {
+					const message = arg.trim();
+					if (!message) {
+						notify(ctx, "Usage: /orchestra broadcast <message>", "error");
+						return;
+					}
+					const targets = liveDispatches(runtime.state, activeRun(runtime.state)?.id);
+					if (targets.length === 0) {
+						notify(ctx, "No live workers to broadcast to.", "warning");
+						return;
+					}
+					const lines: string[] = [];
+					for (const target of targets) {
+						try {
+							await sendToWorker(target, message, ctx);
+							lines.push(`✓ ${shortId(target.id)} ${target.agent}`);
+						} catch (error) {
+							lines.push(`✗ ${shortId(target.id)}: ${error instanceof Error ? error.message : String(error)}`);
+						}
+					}
+					notify(ctx, `Broadcast to ${targets.length} worker(s):\n${lines.join("\n")}`);
+					return;
+				}
 				case "grep": {
 					const query = arg.trim();
 					if (!query) {
@@ -2069,7 +2108,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				default:
 					notify(
 						ctx,
-						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|resume <id> [msg]|retry <id> [note]|questions|config]",
+						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|resume <id> [msg]|retry <id> [note]|broadcast <msg>|questions|config]",
 						"error",
 					);
 			}
