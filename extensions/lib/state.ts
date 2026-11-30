@@ -6,7 +6,16 @@
  * processes never touch this file, they only exchange mail (see `mail.ts`).
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	readdirSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
@@ -105,7 +114,7 @@ export function runOf(state: OrchestraState): Run {
 
 export function createRun(
 	state: OrchestraState,
-	input: { name?: string; goal?: string; budgetUsd?: number },
+	input: { name?: string; goal?: string; budgetUsd?: number; template?: string },
 ): Run {
 	const now = nowIso();
 	const seq = ++state.seq;
@@ -114,6 +123,7 @@ export function createRun(
 		name: input.name?.trim() || `run-${seq}`,
 		goal: input.goal,
 		budgetUsd: input.budgetUsd,
+		template: input.template,
 		status: "active",
 		createdAt: now,
 		updatedAt: now,
@@ -121,6 +131,64 @@ export function createRun(
 	state.runs[run.id] = run;
 	state.activeRunId = run.id;
 	return run;
+}
+
+/**
+ * Follow `deps` from one task and return the path back to it when they loop.
+ * Returns undefined when the graph under `taskId` is acyclic.
+ */
+export function findDependencyCycle(state: OrchestraState, taskId: string): string[] | undefined {
+	const path: string[] = [];
+	const seen = new Set<string>();
+	const walk = (id: string): string[] | undefined => {
+		if (seen.has(id)) return undefined;
+		seen.add(id);
+		path.push(id);
+		for (const dep of state.tasks[id]?.deps ?? []) {
+			if (dep === taskId) return [...path, taskId];
+			const found = walk(dep);
+			if (found) return found;
+		}
+		path.pop();
+		return undefined;
+	};
+	return walk(taskId);
+}
+
+/** Throw when setting `deps` on `taskId` would create a dependency loop. */
+export function assertNoCycle(state: OrchestraState, taskId: string, deps: string[]): void {
+	const clone: OrchestraState = { ...state, tasks: { ...state.tasks } };
+	if (clone.tasks[taskId]) clone.tasks[taskId] = { ...(clone.tasks[taskId] as Task), deps };
+	for (const dep of deps) {
+		if (dep === taskId) throw new Error(`Task ${taskId} cannot depend on itself.`);
+		if (!clone.tasks[dep]) throw new Error(`Unknown dependency ${dep}.`);
+	}
+	const cycle = findDependencyCycle(clone, taskId);
+	if (cycle) {
+		const titles = cycle.map((id) => clone.tasks[id]?.title ?? id);
+		throw new Error(`Dependency cycle: ${titles.join(" -> ")}.`);
+	}
+}
+
+/** Tasks that are part of a loop, mapped to their path, for load-time repair. */
+export function cyclicTasks(state: OrchestraState): Map<string, string[]> {
+	const found = new Map<string, string[]>();
+	for (const task of Object.values(state.tasks)) {
+		if (task.deps.length === 0) continue;
+		const cycle = findDependencyCycle(state, task.id);
+		if (cycle) found.set(task.id, cycle);
+	}
+	return found;
+}
+
+export function setTaskDeps(state: OrchestraState, taskId: string, deps: string[]): Task {
+	const task = state.tasks[taskId];
+	if (!task) throw new Error(`Unknown task ${taskId}.`);
+	assertNoCycle(state, taskId, deps);
+	task.deps = [...new Set(deps)];
+	task.updatedAt = nowIso();
+	refreshTaskReadiness(state);
+	return task;
 }
 
 export function createTask(
@@ -139,6 +207,10 @@ export function createTask(
 		createdAt: now,
 		updatedAt: now,
 	};
+	for (const dep of task.deps) {
+		if (!state.tasks[dep]) throw new Error(`Unknown dependency ${dep}.`);
+		if (dep === task.id) throw new Error("A task cannot depend on itself.");
+	}
 	state.tasks[task.id] = task;
 	refreshTaskReadiness(state);
 	return task;
@@ -161,6 +233,9 @@ export function createDispatch(
 		sessionId?: string;
 		resumedFrom?: string;
 		retryOf?: string;
+		baseCommit?: string;
+		attempt?: number;
+		retries?: number;
 		keepOpen: boolean;
 	},
 ): Dispatch {
@@ -179,6 +254,9 @@ export function createDispatch(
 		sessionId: input.sessionId,
 		resumedFrom: input.resumedFrom,
 		retryOf: input.retryOf,
+		baseCommit: input.baseCommit,
+		attempt: input.attempt ?? 1,
+		retries: input.retries,
 		lastEventAt: nowIso(),
 		thinking: input.thinking,
 		tools: input.tools,
@@ -211,8 +289,20 @@ export function listDispatches(state: OrchestraState, runId?: string): Dispatch[
 }
 
 export function refreshTaskReadiness(state: OrchestraState): void {
+	const cycles = cyclicTasks(state);
+	for (const [taskId, cycle] of cycles) {
+		const task = state.tasks[taskId];
+		if (!task || task.status === "running" || task.status === "done") continue;
+		const note = `dependency cycle: ${cycle.map((id) => state.tasks[id]?.title ?? id).join(" -> ")}`;
+		if (task.status !== "blocked" || task.error !== note) {
+			task.status = "blocked";
+			task.error = note;
+			task.updatedAt = nowIso();
+		}
+	}
 	for (const task of Object.values(state.tasks)) {
 		if (task.status !== "pending" && task.status !== "ready" && task.status !== "blocked") continue;
+		if (cycles.has(task.id)) continue;
 		const deps = task.deps.map((dep) => state.tasks[dep]).filter(Boolean);
 		if (deps.some((dep) => dep.status === "failed")) {
 			if (task.status !== "blocked") {
@@ -245,9 +335,174 @@ export function totalUsage(state: OrchestraState, runId?: string) {
 }
 
 export function isTerminalStatus(status: DispatchStatus): boolean {
-	return status !== "starting" && status !== "running" && status !== "question";
+	return status !== "starting" && status !== "running" && status !== "question" && status !== "orphaned";
 }
 
+/** True when the pid belongs to a live process we can still signal. */
+export function pidAlive(pid: number | undefined): boolean {
+	if (!pid || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		// EPERM means the process exists but belongs to someone else.
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
+ * Classify dispatches that a previous coordinator left non-terminal: a live pid
+ * becomes `orphaned` (stoppable, resumable), a dead one `lost`.
+ */
+export function reconcileOrphans(
+	state: OrchestraState,
+	options: { isAlive?: (pid: number | undefined) => boolean } = {},
+): { orphaned: string[]; lost: string[] } {
+	const alive = options.isAlive ?? pidAlive;
+	const result: { orphaned: string[]; lost: string[] } = { orphaned: [], lost: [] };
+	for (const dispatch of Object.values(state.dispatches)) {
+		if (isTerminalStatus(dispatch.status)) continue;
+		if (alive(dispatch.pid)) {
+			dispatch.status = "orphaned";
+			dispatch.error = `Process ${dispatch.pid} is still running, but it belongs to a previous coordinator session. Stop it with worker_stop (SIGTERM) or resume the work with worker_resume.`;
+			dispatch.stalledAt = undefined;
+			dispatch.lastEventAt = dispatch.lastEventAt ?? dispatch.startedAt;
+			result.orphaned.push(dispatch.id);
+		} else {
+			dispatch.status = "lost";
+			dispatch.endedAt = nowIso();
+			dispatch.error = "Coordinator restarted; the worker process is gone.";
+			result.lost.push(dispatch.id);
+		}
+	}
+	return result;
+}
+
+/** Signal a pid, politely first. Returns true when a signal was delivered. */
+export function killPid(pid: number | undefined, signal: NodeJS.Signals = "SIGTERM"): boolean {
+	if (!pid || pid <= 0) return false;
+	try {
+		process.kill(pid, signal);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+
+// ---------------------------------------------------------------------------
+// retention: delete data that archiving only moved aside
+// ---------------------------------------------------------------------------
+
+export interface PruneOptions {
+	/** Delete things older than this many days (default 30). */
+	days?: number;
+	/** Report what would go without deleting anything. */
+	dryRun?: boolean;
+	/** Reference time, for tests. */
+	now?: number;
+}
+
+export interface PruneResult {
+	files: string[];
+	bytes: number;
+	/** Directories removed (archived runs). */
+	runs: string[];
+	dryRun: boolean;
+	days: number;
+}
+
+function directorySize(dir: string): number {
+	let total = 0;
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const full = join(dir, entry.name);
+		if (entry.isDirectory()) total += directorySize(full);
+		else if (entry.isFile()) {
+			try {
+				total += statSync(full).size;
+			} catch {
+				// vanished while we walked; ignore
+			}
+		}
+	}
+	return total;
+}
+
+/**
+ * Newest content mtime under a path. A directory is judged by the newest thing
+ * inside it (not by its own mtime, which changes when anything is written), so
+ * an archived run expires N days after its last file was touched.
+ */
+function newestMtime(target: string): number {
+	let stats;
+	try {
+		stats = statSync(target);
+	} catch {
+		return 0;
+	}
+	if (!stats.isDirectory()) return stats.mtimeMs;
+	let newest = 0;
+	let entries = 0;
+	for (const entry of readdirSync(target, { withFileTypes: true })) {
+		entries += 1;
+		newest = Math.max(newest, newestMtime(join(target, entry.name)));
+	}
+	return entries === 0 ? stats.mtimeMs : newest;
+}
+
+/**
+ * Remove archived runs and orphaned files older than a window. Live state is
+ * never touched: archived runs are already out of `state.json`, and an orphan is
+ * a log/prompt/mail/export whose dispatch no longer exists.
+ */
+export function pruneStore(root: string, state: OrchestraState, options: PruneOptions = {}): PruneResult {
+	const paths = storePaths(root);
+	const days = options.days && options.days > 0 ? options.days : 30;
+	const now = options.now ?? Date.now();
+	const cutoff = now - days * 86_400_000;
+	const result: PruneResult = { files: [], bytes: 0, runs: [], dryRun: Boolean(options.dryRun), days };
+
+	const old = (file: string): boolean => {
+		const mtime = newestMtime(file);
+		return mtime > 0 && mtime < cutoff;
+	};
+
+	// Archived runs: whole directories, judged by their newest file.
+	if (existsSync(paths.archiveDir)) {
+		for (const entry of readdirSync(paths.archiveDir, { withFileTypes: true })) {
+			if (!entry.isDirectory()) continue;
+			const dir = join(paths.archiveDir, entry.name);
+			if (!old(dir)) continue;
+			result.runs.push(entry.name);
+			result.files.push(dir);
+			result.bytes += directorySize(dir);
+			if (!options.dryRun) rmSync(dir, { recursive: true, force: true });
+		}
+	}
+
+	// Orphans: data whose dispatch or run no longer exists in the live state.
+	const knownDispatches = new Set(Object.keys(state.dispatches));
+	const knownRuns = new Set(Object.keys(state.runs));
+	const sweep = (dir: string, keep: (name: string) => boolean) => {
+		if (!existsSync(dir)) return;
+		for (const entry of readdirSync(dir, { withFileTypes: true })) {
+			const name = entry.name;
+			if (keep(name)) continue;
+			const full = join(dir, name);
+			if (!old(full)) continue;
+			result.files.push(full);
+			result.bytes += entry.isDirectory() ? directorySize(full) : statSync(full).size;
+			if (!options.dryRun) rmSync(full, { recursive: true, force: true });
+		}
+	};
+
+	sweep(paths.logsDir, (name) => knownDispatches.has(name.replace(/\.jsonl$/, "")));
+	sweep(paths.promptsDir, (name) => knownDispatches.has(name.replace(/\.md$/, "")));
+	sweep(paths.mailDir, (name) => knownDispatches.has(name));
+	sweep(paths.exportsDir, (name) => knownRuns.has(name.replace(/\.(jsonl|json|md)$/, "")));
+
+	return result;
+}
 
 // ---------------------------------------------------------------------------
 // archiving: keep state.json small without losing history

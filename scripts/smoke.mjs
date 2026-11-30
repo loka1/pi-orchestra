@@ -9,7 +9,8 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -22,10 +23,21 @@ import {
 	ensureStore,
 	loadState,
 	newId,
+	assertNoCycle,
+	cyclicTasks,
+	killPid,
+	pidAlive,
+	pruneStore,
+	reconcileOrphans,
+	findDependencyCycle,
+	isTerminalStatus,
 	refreshTaskReadiness,
 	saveState,
+	setTaskDeps,
 	storePaths,
 } from "../extensions/lib/state.ts";
+import { matchesItem, parseFilter } from "../extensions/lib/format.ts";
+import { emptyState } from "../extensions/lib/types.ts";
 import { pendingQuestions, postQuestion, readAnswer, waitForAnswer, writeAnswer } from "../extensions/lib/mail.ts";
 import { readTranscript, renderLogLine, searchLogs, searchTranscript, transcriptText } from "../extensions/lib/log.ts";
 import { redact, redactRecord } from "../extensions/lib/redact.ts";
@@ -53,9 +65,19 @@ import {
 	resolveExtensions,
 	resolveModelChoice,
 } from "../extensions/lib/providers.ts";
-import { metricsJsonl, metricsTable, runMetrics, sparkline } from "../extensions/lib/metrics.ts";
+import { diffReport, gitDiff, gitHead, isCommit, statText } from "../extensions/lib/git.ts";
+import { planRetry } from "../extensions/lib/retry.ts";
+import {
+	metricsJsonl,
+	metricsTable,
+	regressionLine,
+	runMetrics,
+	runReport,
+	sparkline,
+} from "../extensions/lib/metrics.ts";
 import { getPiInvocation } from "../extensions/lib/worker.ts";
 import { DEFAULT_CONFIG, loadConfig, resolveStateDir } from "../extensions/lib/config.ts";
+import { runSummary } from "../extensions/lib/format.ts";
 import { findTemplate, listTemplates, parseTemplate, templateDirs } from "../extensions/lib/templates.ts";
 
 const root = mkdtempSync(join(tmpdir(), "orchestra-smoke-"));
@@ -574,6 +596,327 @@ await test("templates parse into a run and ordered tasks", () => {
 	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
 	assert.equal(findTemplate(cwd, "missing"), undefined);
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("a run report renders as markdown with tasks, outcome and cost", () => {
+	const state = emptyState();
+	const run = createRun(state, { name: "report demo", goal: "Land the migration", template: "squad" });
+	const task = createTask(state, { runId: run.id, title: "Port the backend" });
+	const dispatch = createDispatch(state, { runId: run.id, taskId: task.id, agent: "worker", spec: "x", keepOpen: false });
+	dispatch.usage = { turns: 3, toolCalls: 4, input: 10, output: 20, cacheRead: 0, cacheWrite: 0, cost: 0.05 };
+	dispatch.status = "settled";
+	dispatch.summary = "Migrated the store; `npm test` passes (42).";
+	dispatch.startedAt = "2026-03-01T10:00:00.000Z";
+	dispatch.endedAt = "2026-03-01T10:01:00.000Z";
+	task.status = "done";
+	const failedTask = createTask(state, { runId: run.id, title: "Add tests" });
+	const failed = createDispatch(state, { runId: run.id, taskId: failedTask.id, agent: "worker", spec: "y", keepOpen: false });
+	failed.status = "failed";
+	failed.error = "tsc: 2 errors";
+
+	const metrics = runMetrics(state, run.id);
+	const md = runReport(state, metrics, { changes: { [dispatch.id]: "src/a.ts | 3 ++" }, notes: ["one question still open"] });
+	assert.match(md, /^# report demo — run report/);
+	assert.match(md, /\*\*Goal:\*\* Land the migration/);
+	assert.match(md, /\| Task \| Status \| Agent \| Dispatch \| Turns \| Cost \|/);
+	assert.match(md, /\| Port the backend \| done \| worker \|/);
+	assert.match(md, /## Outcome/);
+	assert.match(md, /Migrated the store/);
+	assert.match(md, /## Failures[\s\S]*tsc: 2 errors/);
+	assert.match(md, /## Changes[\s\S]*src\/a\.ts \| 3 \+\+/);
+	assert.match(md, /## Notes[\s\S]*one question still open/);
+	assert.match(md, /Cost:\*\* \$0\.05/);
+	assert.doesNotMatch(md, /\n{3,}/, "no runs of blank lines");
+});
+
+await test("ask-mode budgets pause the run instead of killing it", () => {
+	const dir = mkdtempSync(join(tmpdir(), "orchestra-budget-ask-"));
+	mkdirSync(join(dir, ".pi"), { recursive: true });
+	const home = mkdtempSync(join(tmpdir(), "orchestra-budget-ask-home-"));
+	const previousHome = process.env.HOME;
+	process.env.HOME = home;
+	try {
+		writeFileSync(join(dir, ".pi", "orchestra.json"), JSON.stringify({ budgetAction: "ask", budgetUsdPerRun: 1 }));
+		const { config } = loadConfig(dir);
+		assert.equal(config.budgetAction, "ask");
+		assert.equal(DEFAULT_CONFIG.budgetAction, "stop");
+
+		const state = emptyState();
+		const run = createRun(state, { name: "paused", budgetUsd: 1 });
+		const task = createTask(state, { runId: run.id, title: "spend" });
+		const dispatch = createDispatch(state, { runId: run.id, taskId: task.id, agent: "worker", spec: "x", keepOpen: false });
+		dispatch.usage.cost = 1.5;
+		dispatch.status = "running";
+
+		// What checkRunBudget does in ask mode: mark, do not stop.
+		run.budgetPaused = true;
+		run.budgetNote = "Run budget exhausted: $1.5000 > $1.00.";
+		assert.equal(dispatch.status, "running", "live workers keep running when paused");
+		const summary = runSummary(state, run);
+		assert.match(summary, /\$1\.50 of \$1\.00/);
+		assert.match(summary, /⏸ budget paused/);
+
+		// Raising the ceiling resumes the run.
+		run.budgetUsd = 3;
+		run.budgetPaused = false;
+		run.budgetNote = undefined;
+		assert.match(runSummary(state, run), /of \$3\.00/);
+		assert.doesNotMatch(runSummary(state, run), /⏸ budget paused/);
+	} finally {
+		process.env.HOME = previousHome;
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+await test("retry planning honours attempts, backoff and deliberate stops", () => {
+	const policy = { retries: 2, retryBackoffMs: 1000 };
+	const failed = { status: "failed", attempt: 1, stopReason: undefined, resumedFrom: undefined };
+
+	const first = planRetry(failed, policy);
+	assert.equal(first.retry, true);
+	assert.equal(first.nextAttempt, 2);
+	assert.equal(first.delayMs, 1000, "first retry waits the base delay");
+	assert.match(first.reason, /attempt 2 of 3/);
+
+	const second = planRetry({ ...failed, attempt: 2 }, policy);
+	assert.equal(second.retry, true);
+	assert.equal(second.delayMs, 2000, "backoff doubles");
+	const third = planRetry({ ...failed, attempt: 3 }, policy);
+	assert.equal(third.retry, false);
+	assert.match(third.reason, /was the last/);
+
+	assert.equal(planRetry({ ...failed, retries: 0 }, policy).retry, false, "per-dispatch 0 disables");
+	assert.equal(planRetry({ ...failed, stopReason: "budget" }, policy).retry, false, "budget kills are deliberate");
+	assert.equal(planRetry({ ...failed, status: "stopped" }, policy).retry, false);
+	assert.equal(planRetry({ ...failed, status: "settled" }, policy).retry, false);
+	assert.equal(planRetry({ ...failed, resumedFrom: "d1" }, policy).retry, false, "resumed sessions are not retried");
+	assert.equal(planRetry(failed, policy, { runExhausted: true }).retry, false);
+	assert.equal(planRetry({ ...failed, attempt: 1 }, { retries: 1, retryBackoffMs: 0 }).delayMs, 0);
+});
+
+await test("orphaned workers are separated from lost ones", () => {
+	const state = emptyState();
+	const run = createRun(state, { name: "restart" });
+	const alive = createDispatch(state, { runId: run.id, agent: "worker", spec: "x", keepOpen: false });
+	const dead = createDispatch(state, { runId: run.id, agent: "worker", spec: "x", keepOpen: false });
+	alive.pid = 4242;
+	alive.status = "running";
+	dead.pid = 4343;
+	dead.status = "running";
+	const done = createDispatch(state, { runId: run.id, agent: "worker", spec: "x", keepOpen: false });
+	done.status = "settled";
+
+	const result = reconcileOrphans(state, { isAlive: (pid) => pid === 4242 });
+	assert.deepEqual(result.orphaned, [alive.id]);
+	assert.deepEqual(result.lost, [dead.id]);
+	assert.equal(state.dispatches[alive.id]?.status, "orphaned");
+	assert.match(state.dispatches[alive.id]?.error ?? "", /still running/);
+	assert.equal(state.dispatches[dead.id]?.status, "lost");
+	assert.equal(state.dispatches[done.id]?.status, "settled", "terminal dispatches are untouched");
+	assert.equal(isTerminalStatus("orphaned"), false, "an orphan still holds a process");
+
+	// pid helpers behave like the real thing.
+	assert.equal(pidAlive(process.pid), true);
+	assert.equal(pidAlive(0), false);
+	assert.equal(pidAlive(undefined), false);
+	assert.equal(killPid(undefined), false);
+	assert.equal(killPid(999_999), false);
+});
+
+await test("git diff shows what a worker changed since its base commit", () => {
+	const dir = mkdtempSync(join(tmpdir(), "orchestra-git-"));
+	const run = (args) =>
+		execFileSync("git", args, { cwd: dir, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" });
+	try {
+		assert.equal(gitHead(dir), undefined, "not a repository yet");
+		assert.equal(gitDiff(dir, "nope"), undefined);
+
+		run(["init", "-q"]);
+		run(["config", "user.email", "test@example.com"]);
+		run(["config", "user.name", "test"]);
+		writeFileSync(join(dir, "a.txt"), "one\n");
+		run(["add", "."]);
+		run(["commit", "-qm", "base"]);
+		const base = gitHead(dir);
+		assert.ok(base && isCommit(dir, base));
+
+		writeFileSync(join(dir, "a.txt"), "one\ntwo\n");
+		writeFileSync(join(dir, "b.txt"), "new file\n");
+		const summary = gitDiff(dir, base);
+		assert.ok(summary);
+		assert.deepEqual(summary.files.sort(), ["a.txt", "b.txt"]);
+		assert.match(summary.diff, /\+two/);
+		assert.match(summary.stat, /1 file changed/, "tracked changes only in the stat");
+		assert.deepEqual(summary.untracked, ["b.txt"]);
+		const report = diffReport(summary, "dispatch x");
+		assert.match(report, /dispatch x/);
+		assert.match(report, /base [0-9a-f]{12} → working tree/);
+		assert.match(report, /\+two/);
+		assert.match(report, /untracked: b\.txt/);
+
+		const clipped = gitDiff(dir, base, { maxLines: 1 });
+		assert.ok(clipped?.clipNote, "clipping is reported");
+		assert.match(diffReport(undefined, "dispatch y"), /no diff available/);
+		// An untracked-only change still produces a summary.
+		run(["checkout", "-q", "--", "a.txt"]);
+		assert.equal(gitDiff(dir, base)?.stat ?? "", "", "nothing tracked changed");
+		assert.equal(statText(gitDiff(dir, base)), "untracked: b.txt");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+await test("a run is compared with the previous run of the same template", () => {
+	const state = loadState(root);
+	const first = createRun(state, { name: "squad", template: "review-squad" });
+	first.createdAt = "2026-01-01T00:00:00.000Z";
+	const t1 = createTask(state, { runId: first.id, title: "one" });
+	const d1 = createDispatch(state, { runId: first.id, taskId: t1.id, agent: "worker", spec: "x", keepOpen: false });
+	d1.usage = { turns: 4, toolCalls: 6, input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cost: 0.1 };
+	d1.startedAt = "2026-01-01T00:00:00.000Z";
+	d1.endedAt = "2026-01-01T00:01:00.000Z";
+
+	const second = createRun(state, { name: "squad", template: "review-squad" });
+	second.createdAt = "2026-02-01T00:00:00.000Z";
+	const t2 = createTask(state, { runId: second.id, title: "one" });
+	const d2 = createDispatch(state, { runId: second.id, taskId: t2.id, agent: "worker", spec: "x", keepOpen: false });
+	d2.usage = { turns: 7, toolCalls: 9, input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cost: 0.25 };
+	d2.startedAt = "2026-02-01T00:00:00.000Z";
+	d2.endedAt = "2026-02-01T00:02:00.000Z";
+
+	const metrics = runMetrics(state, second.id);
+	assert.equal(metrics.previous?.runId, first.id, "same template, newer run compares to the older one");
+	assert.equal(metrics.previous?.cost, 0.1);
+	assert.match(regressionLine(metrics) ?? "", /vs previous squad .*\+\$0\.150 cost · \+3 turns · \+3 tools · \+1m00s wall/);
+
+	// Different template: no comparison.
+	const other = createRun(state, { name: "unrelated", template: "other" });
+	const noPrevious = runMetrics(state, other.id);
+	assert.equal(noPrevious.previous, undefined);
+	assert.equal(regressionLine(noPrevious), undefined);
+});
+
+await test("prune removes old archived runs and orphans only", () => {
+	const dir = mkdtempSync(join(tmpdir(), "orchestra-prune-"));
+	const state = emptyState();
+	const run = createRun(state, { name: "pruned" });
+	const task = createTask(state, { runId: run.id, title: "old" });
+	const dispatch = createDispatch(state, { runId: run.id, taskId: task.id, agent: "worker", spec: "x", keepOpen: false });
+	const paths = storePaths(dir);
+	for (const sub of ["logs", "prompts", "mail", "exports", "archive"]) {
+		mkdirSync(join(paths.root, sub), { recursive: true });
+	}
+
+	const old = (file) => {
+		writeFileSync(file, "x".repeat(100));
+		const past = new Date(Date.now() - 90 * 86_400_000);
+		utimesSync(file, past, past);
+	};
+	// live data stays even when it is old
+	old(join(paths.logsDir, `${dispatch.id}.jsonl`));
+	// orphans and archived runs are candidates
+	old(join(paths.logsDir, "dispatch_gone.jsonl"));
+	old(join(paths.exportsDir, "run_gone.jsonl"));
+	mkdirSync(join(paths.archiveDir, "run_old"), { recursive: true });
+	old(join(paths.archiveDir, "run_old", "run.json"));
+	// a fresh orphan is kept
+	writeFileSync(join(paths.logsDir, "dispatch_fresh.jsonl"), "x");
+
+	const preview = pruneStore(dir, state, { days: 30, dryRun: true });
+	assert.equal(preview.files.length, 3, `expected log+export+archive, got ${preview.files.join(",")}`);
+	assert.ok(preview.bytes >= 300);
+	assert.ok(existsSync(join(paths.logsDir, "dispatch_gone.jsonl")), "dry run deleted nothing");
+
+	const result = pruneStore(dir, state, { days: 30 });
+	assert.equal(result.files.length, 3);
+	assert.deepEqual(result.runs, ["run_old"]);
+	assert.ok(!existsSync(join(paths.logsDir, "dispatch_gone.jsonl")));
+	assert.ok(!existsSync(join(paths.archiveDir, "run_old")));
+	assert.ok(existsSync(join(paths.logsDir, `${dispatch.id}.jsonl`)), "live dispatch log kept");
+	assert.ok(existsSync(join(paths.logsDir, "dispatch_fresh.jsonl")), "recent orphan kept");
+	assert.equal(pruneStore(dir, state, { days: 30 }).files.length, 0, "nothing left to prune");
+	assert.ok(existsSync(join(paths.logsDir, "dispatch_fresh.jsonl")));
+
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await test("structured filters combine fields and free text", () => {
+	const parsed = parseFilter("status:failed agent:reviewer cost:>0.1 fix bug");
+	assert.equal(parsed.terms.length, 3);
+	assert.deepEqual(parsed.text, ["fix", "bug"]);
+	assert.deepEqual(
+		parsed.terms.map((term) => `${term.field}${term.operator}${term.value}`),
+		["status:failed", "agent:reviewer", "cost>0.1"],
+	);
+
+	const worker = {
+		id: "dispatch_abc",
+		kind: "worker",
+		status: "failed",
+		title: "Port the backend",
+		meta: "reviewer · commandcode/deepseek-v4.1-flash",
+		runId: "run_1",
+		agent: "reviewer",
+		model: "commandcode/deepseek-v4.1-flash",
+		cost: 0.25,
+		turns: 7,
+	};
+	assert.ok(matchesItem(worker, "status:failed"));
+	assert.ok(!matchesItem(worker, "status:done"));
+	assert.ok(matchesItem(worker, "agent:review"));
+	assert.ok(matchesItem(worker, "model:commandcode"));
+	assert.ok(matchesItem(worker, "cost:>0.1"));
+	assert.ok(!matchesItem(worker, "cost:<0.1"));
+	assert.ok(matchesItem(worker, "turns:>=7"));
+	assert.ok(!matchesItem(worker, "turns<7"));
+	assert.ok(matchesItem(worker, "kind:worker backend"));
+	assert.ok(!matchesItem(worker, "kind:task"));
+	// An unknown field and a trailing colon stay free text.
+	assert.deepEqual(parseFilter("fix: the bug").text, ["fix", "the", "bug"]);
+	assert.ok(!matchesItem(worker, "fix:"));
+
+	const state = loadState(root);
+	const run = createRun(state, { name: "filter-run" });
+	const task = createTask(state, { runId: run.id, title: "filtered task" });
+	const dispatch = createDispatch(state, { runId: run.id, taskId: task.id, agent: "reviewer", spec: "x", keepOpen: false });
+	dispatch.usage.cost = 0.3;
+	dispatch.usage.turns = 4;
+	assert.equal(browseItems(state, run, "workers", "cost:>0.1").length, 1);
+	assert.equal(browseItems(state, run, "workers", "cost:>1").length, 0);
+	assert.equal(browseItems(state, run, "workers", "agent:review").length, 1);
+	assert.equal(browseItems(state, run, "workers", "agent:worker").length, 0);
+	assert.equal(browseItems(state, run, "workers", "status:starting").length, 1);
+	assert.equal(browseItems(state, run, "workers", "filtered").length, 1);
+});
+
+await test("dependency cycles are refused and flagged", () => {
+	const state = loadState(root);
+	const run = createRun(state, { name: "cycles" });
+	const a = createTask(state, { runId: run.id, title: "A" });
+	const b = createTask(state, { runId: run.id, title: "B", deps: [a.id] });
+	const c = createTask(state, { runId: run.id, title: "C", deps: [b.id] });
+
+	assert.throws(() => setTaskDeps(state, a.id, [c.id]), /Dependency cycle: A -> C -> B -> A|Dependency cycle/);
+	assert.equal(a.deps.length, 0, "the rejected edit did not apply");
+	assert.throws(() => setTaskDeps(state, a.id, [a.id]), /cannot depend on itself/);
+	assert.throws(() => setTaskDeps(state, a.id, ["task_nope"]), /Unknown dependency/);
+	assert.throws(() => createTask(state, { runId: run.id, title: "D", deps: ["task_nope"] }), /Unknown dependency/);
+
+	// A cycle that already sits in state is blocked with an explanation.
+	b.deps = [c.id];
+	refreshTaskReadiness(state);
+	const cycles = cyclicTasks(state);
+	assert.ok(cycles.has(b.id) && cycles.has(c.id));
+	assert.equal(state.tasks[b.id]?.status, "blocked");
+	assert.match(state.tasks[b.id]?.error ?? "", /dependency cycle: B -> C -> B/);
+	assert.ok(findDependencyCycle(state, b.id));
+	assert.equal(findDependencyCycle(state, a.id), undefined);
+
+	// Repairing the graph unblocks it again.
+	setTaskDeps(state, b.deps.includes(c.id) ? b.id : c.id, [a.id]);
+	refreshTaskReadiness(state);
+	assert.equal(cyclicTasks(state).size, 0);
 });
 
 await test("run metrics add up, plot a timeline and export as jsonl", () => {

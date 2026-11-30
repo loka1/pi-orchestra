@@ -20,7 +20,8 @@ starting → running → (question ↔ running)* → settled
 | `stopped` | Aborted by `worker_stop`, `/orchestra stop`, or shutdown. |
 | `failed` | Process exited without settling, or the prompt was rejected. |
 | `timeout` | `timeoutMs` expired; the process was stopped. |
-| `lost` | State said running, but a coordinator restart left no process. |
+| `orphaned` | A coordinator restart found the process still alive (⚡): stoppable by pid, resumable. |
+| `lost` | State said running, and the process is gone. |
 
 ## What a worker receives
 
@@ -95,6 +96,11 @@ returns as soon as a gate appears, so a blocked worker never deadlocks a wait.
 
 A resume of a task that was already `done` puts the task back to `running`, so
 readiness and the widget stay honest.
+
+`retries` closes the loop: when a worker ends `failed`/`timeout` (not a
+deliberate stop, not a resumed session), the coordinator queues a repair
+dispatch after `retryBackoffMs` (doubling per attempt, capped at 5 minutes), up
+to the attempt budget, and reports when the next attempt starts.
 
 ## Limits
 

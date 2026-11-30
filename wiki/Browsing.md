@@ -13,7 +13,7 @@ tasks · workers · runs    / search
   ✗ failed         T1 — Lite tag manager matches the handoff
   ◌ ready          W5 — Compare page
   ✓ 9 settled · 3 timed out — /orchestra browse
-↑↓ move · ⏎ open · space mark · x stop · r retry · c copy · d log · m msg · s/t sort · f follow · tab scope · q quit
+↑↓ · ⏎ · space mark · x stop · r retry · c copy · d log · D diff · m msg · s/t · tab · q quit
 ```
 
 ## Keys
@@ -23,13 +23,14 @@ tasks · workers · runs    / search
 | `↑` `↓` / `j` `k` | move the cursor |
 | `PgUp` `PgDn` | page |
 | `home` `end` | first / last row |
-| `/` | search: typing filters live |
+| `/` | search: typing filters live (field terms supported, see below) |
 | `space` | mark the row (▣); bulk actions then apply to every mark |
 | `s` / `t` | sort by cost / by time (default: urgency) |
 | `esc` | in search: clear it; otherwise close |
 | `tab` | cycle scope: tasks → workers → runs |
 | `enter` | open the detail view |
 | `d` | full transcript of the worker, opening at the tail |
+| `D` | diff of what the worker changed since it started |
 | `m` | message the worker (editor prefilled empty) |
 | `x` | stop the worker, or every marked one (one confirmation) |
 | `r` | retry a worker, or every marked one (`retryOf`, failure prepended) |
@@ -37,6 +38,22 @@ tasks · workers · runs    / search
 | `f` | follow the worker's transcript in the widget |
 | `o` | make the highlighted run active |
 | `q` | close |
+
+## Filters
+
+The search box (and `filter=` on `task_list`/`worker_list`) accepts field terms
+combined with free text:
+
+| Term | Matches |
+| --- | --- |
+| `status:failed` | substring of the status (`status:run` finds running) |
+| `agent:reviewer`, `model:commandcode` | agent / model string |
+| `kind:worker` | exact kind: task, worker or run |
+| `run:ab12`, `id:9c4e`, `task:port` | run id, any id, task title |
+| `cost:>0.1`, `turns:>=8` | numeric comparisons on spend and turns |
+
+Terms are ANDed: `status:failed agent:reviewer cost:>0.1`. An unknown field name
+is treated as plain text, so `fix: the bug` still searches.
 
 ## Ordering
 

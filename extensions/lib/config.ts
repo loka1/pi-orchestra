@@ -49,8 +49,17 @@ export interface OrchestraConfig {
 	budgetUsdPerWorker: number;
 	/** Cost ceiling for a whole run in USD; once reached, no new workers start (0 = off). */
 	budgetUsdPerRun: number;
+	/**
+	 * What to do when a ceiling is reached: "stop" kills the workers, "ask" only
+	 * pauses the run and waits for `orchestra action=budget usd=<n>`.
+	 */
+	budgetAction: "stop" | "ask";
 	/** Wall-clock ceiling per worker: wrap up, then stop (0 = off, `timeoutMs` still applies). */
 	budgetMsPerWorker: number;
+	/** Extra attempts after a failed worker (0 = off). */
+	retries: number;
+	/** Delay before the first retry; doubles per attempt, capped at 5 minutes. */
+	retryBackoffMs: number;
 	/** Grace before a worker that exceeded `budgetMsPerWorker` is stopped. */
 	budgetGraceMs: number;
 	/** Silence (no events) before a worker is flagged as stalled; 0 = off. */
@@ -86,6 +95,9 @@ export const DEFAULT_CONFIG: OrchestraConfig = {
 	budgetGraceMs: 60_000,
 	stallMs: 600_000,
 	stallAction: "notify",
+	budgetAction: "stop",
+	retries: 0,
+	retryBackoffMs: 2000,
 	widgetMaxLines: 8,
 	widgetShowSettled: false,
 	providerExtensions: [],
@@ -140,6 +152,9 @@ function coerce(base: OrchestraConfig, patch: Record<string, unknown>): Orchestr
 	}
 	if (typeof patch.stallMs === "number" && patch.stallMs >= 0) next.stallMs = patch.stallMs;
 	if (patch.stallAction === "notify" || patch.stallAction === "abort") next.stallAction = patch.stallAction;
+	if (patch.budgetAction === "stop" || patch.budgetAction === "ask") next.budgetAction = patch.budgetAction;
+	if (typeof patch.retries === "number" && patch.retries >= 0) next.retries = Math.floor(patch.retries);
+	if (typeof patch.retryBackoffMs === "number" && patch.retryBackoffMs >= 0) next.retryBackoffMs = Math.floor(patch.retryBackoffMs);
 	if (typeof patch.widgetMaxLines === "number" && patch.widgetMaxLines > 0) {
 		next.widgetMaxLines = Math.floor(patch.widgetMaxLines);
 	}

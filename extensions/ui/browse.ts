@@ -21,6 +21,7 @@ export type BrowseResult =
 	| { kind: "copy"; items: BrowseItem[] }
 	| { kind: "follow"; item: BrowseItem }
 	| { kind: "log"; item: BrowseItem }
+	| { kind: "diff"; item: BrowseItem }
 	| { kind: "useRun"; item: BrowseItem };
 
 export interface BrowseSession {
@@ -139,7 +140,7 @@ export function createBrowseComponent(
 	function footer(): string {
 		const keys = searching
 			? "type to filter · enter keep · esc clear"
-			: `↑↓ · ⏎ · space mark${marked.size ? `(${marked.size})` : ""} · x stop · r retry · c copy · d log · m msg · s/t sort · tab · q quit`;
+			: `↑↓ · ⏎ · space mark${marked.size ? `(${marked.size})` : ""} · x stop · r retry · c copy · d log · D diff · m msg · s/t · tab · q quit`;
 		return theme.fg("dim", keys);
 	}
 
@@ -273,6 +274,9 @@ export function createBrowseComponent(
 				return;
 			case "d":
 				if (item) done({ kind: "log", item });
+				return;
+			case "D":
+				if (item) done({ kind: "diff", item });
 				return;
 			case "o":
 				if (item) done({ kind: "useRun", item });

@@ -30,6 +30,8 @@ you (coordinator)                    worker (pi --mode rpc)
 - **Resume and repair.** `worker_resume` reopens a worker's own session (no context lost); `worker_start retryOf=<id>` starts a fresh worker with the failed attempt and its evidence in the brief.
 - **Budgets and a stall watchdog.** Cost and wall-clock ceilings per worker and per run, plus detection of a worker that stopped emitting events — distinct from the hard timeout that kills a long task.
 - **Transcript search and metrics.** `action=search` greps every worker log, `/orchestra grep` does the same from the prompt, and `action=export` writes the run's cost/turn timeline as JSONL.
+- **Reviewable.** Every dispatch records the git commit it started from, so `D` in the browser (or `action=diff`) shows exactly what that worker changed, and `action=report` writes a markdown run report for a PR.
+- **Self-correcting.** Dependency cycles are refused instead of deadlocking a run, `retries` re-dispatches a failed worker with the failure in the brief, and a coordinator restart tells orphaned processes (still alive) apart from lost ones — and can stop them.
 - **Live status.** A compact, width-aware widget ordered by what needs you (questions → running → failed/timeout → ready → settled), plus `/orchestra browse`: a scrollable, searchable list of tasks, workers and runs with detail, message, stop and follow actions.
 - **Durable, local, private.** One JSON state file, one JSONL log per worker, all under `.pi/orchestra/` (git-ignored by the extension itself). Nothing leaves the machine except the model calls you already make.
 - **Isolated by default.** Workers start with `--no-extensions` plus this extension only: no MCP servers, no interactive permission gates, no recursion into more workers.
@@ -87,7 +89,7 @@ cat .pi/orchestra/logs/<dispatch id>.jsonl      # or: /orchestra watch <id>
 
 | Tool | Purpose |
 |---|---|
-| `orchestra` | Control plane: `status`, `run_create`, `run_list`, `run_use`, `task_create`, `task_list`, `task_update`, `worker_start`, `worker_resume`, `worker_list`, `worker_show`, `worker_read`, `worker_stop`, `worker_keep_open`, `worker_send`, `wait`, `answer`, `gate_list`, `search`, `metrics`, `export`, `archive`, `templates`, `reset`. |
+| `orchestra` | Control plane: `status`, `run_create`, `run_list`, `run_use`, `task_create`, `task_list`, `task_update`, `worker_start`, `worker_resume`, `worker_list`, `worker_show`, `worker_read`, `worker_stop`, `worker_keep_open`, `worker_send`, `wait`, `answer`, `gate_list`, `search`, `diff`, `metrics`, `report`, `export`, `budget`, `prune`, `archive`, `templates`, `reset`. |
 | `orchestra_wait` | Block until one dispatch (or every live worker) settles, a question arrives, or the timeout fires. |
 | `orchestra_send` | Steer a running worker, or give a settled worker follow-up work. |
 | `orchestra_answer` | Answer a blocking question (`questionId` comes from a question message or `gate_list`). |
@@ -102,8 +104,12 @@ cat .pi/orchestra/logs/<dispatch id>.jsonl      # or: /orchestra watch <id>
 /orchestra retry <id> [note]   repair a failed worker: same spec, failure prepended
 /orchestra broadcast <msg>     send one message to every live worker
 /orchestra grep <text>         search every worker transcript
-/orchestra metrics             cost/turn table and spend timeline for the active run
+/orchestra metrics             cost/turn table, spend timeline and delta vs the previous run
 /orchestra export [json]       write the run's metrics to .pi/orchestra/exports/
+/orchestra report              markdown run report written to .pi/orchestra/exports/<run>.md
+/orchestra diff <id>           what that worker changed since it started (git diff)
+/orchestra budget [usd]        show spend / raise the run's cost ceiling
+/orchestra prune [days]        delete archived runs and orphaned logs older than N days
 /orchestra archive [keep]      move finished runs to .pi/orchestra/archive/
 /orchestra open <id>           detail of one task/worker/run (task + transcript)
 /orchestra find <query>        text search across tasks
@@ -130,6 +136,7 @@ RPC modes get the same content as text.
 | `PgUp` `PgDn`, `home` `end` | page / jump |
 | `/`, then type | fuzzy search over title, id, agent, meta and status |
 | `space` | mark the row (▣) for bulk actions |
+| `D` | diff of what that worker changed since it started |
 | `s` / `t` | sort by cost / by time (default: urgency) |
 | `esc` | clear the search, then close |
 | `tab` | switch scope: tasks → workers → runs |
@@ -142,6 +149,11 @@ RPC modes get the same content as text.
 | `f` | follow the worker in the widget |
 | `o` | make the highlighted run active |
 | `q` | close |
+
+Search understands fields, not just words: `status:failed`, `agent:reviewer`,
+`kind:worker`, `run:ab12`, `cost:>0.1`, `turns:>=8`, combined with free text
+(`status:failed port backend`). The same syntax works in `task_list`/`worker_list`
+`filter` and in the non-TUI `/orchestra find`.
 
 The detail pane scrolls, and its transcript tails live: opening a log pager
 starts at the end and keeps following (`f` toggles, scrolling pins it). Rows are
@@ -180,12 +192,33 @@ A worker can be expensive or quiet without being stuck, and neither is caught by
   as `⚠ stalled 12m` in the widget, and sends a message. `stallAction: "abort"`
   stops it instead.
 
+`budgetAction: "ask"` turns the ceiling into a checkpoint rather than a kill
+switch: live workers finish their step, nothing new starts, the run shows
+`⏸ budget paused`, and `orchestra action=budget usd=<n>` (or `/orchestra budget`)
+raises it and reopens the gate.
+
+`retries` (and `worker_start retries=`) re-dispatch a failed worker on its own,
+with exponential backoff; a repair dispatch keeps `attempt`, so the policy stops
+after the budget and never retries a deliberate kill (`stopped`, budget, stall).
+Processes that survive a coordinator restart become `⚡ orphaned` instead of
+`lost`: their pid can still be stopped with `worker_stop`, and `worker_resume`
+continues from the stored session.
+
 When a worker fails, `worker_start retryOf=<dispatch>` starts a repair attempt:
 it reuses the spec, agent, tools and model, and leads the prompt with the
 previous status, error, last tool and report so the new worker checks the tree
 before redoing anything. With `sessionMode: "session"`,
 `worker_resume dispatch=<id>` goes further and reopens the *same* session, so
 nothing the worker learned is lost.
+
+## Cycles, retention and limits
+
+`task_create deps=` and `task_update deps=` refuse a dependency loop and print
+the path (`A -> C -> B -> A`), so a typo cannot silently deadlock a run; a cycle
+that is already on disk is shown as `⊘ blocked` with that note until the graph is
+fixed. `orchestra action=prune days=<n> dryRun=<bool>` (or `/orchestra prune 30`)
+deletes archived run directories and orphaned logs/prompts/mail/exports older
+than the window — live state is never touched.
 
 ## Split decisions and search
 
@@ -201,12 +234,18 @@ redacted before a line is appended.
 
 ## Metrics and export
 
-`orchestra action=metrics` prints the per-worker table, totals and a spend
-sparkline for the active run; the run detail pane in the browser shows the same
+`orchestra action=metrics` prints the per-worker table, totals, a spend
+sparkline and — when a run with the same template or name exists — a delta line
+(`vs previous squad: +$0.15 cost · +3 turns …`); the run detail pane in the browser shows the same
 under **Cost & turns**. `orchestra action=export` (or `/orchestra export [json]`)
 writes `.pi/orchestra/exports/<runId>.jsonl`: one `run` header line, one `worker`
 line per dispatch (turns, tools, tokens, cost, duration) and one `point` per
 timeline event with cumulative cost and turns.
+
+`orchestra action=report` turns the same numbers into a markdown report —
+goal, task table, each worker's report, failures, diff stats and the cost
+regression — and writes it to `.pi/orchestra/exports/<runId>.md`. That is the
+file to paste into a PR.
 
 ## Templates
 
@@ -264,8 +303,11 @@ Merged from JSON files (project wins over global):
   "budgetUsdPerRun": 0,
   "budgetMsPerWorker": 0,
   "budgetGraceMs": 60000,
+  "budgetAction": "stop",
   "stallMs": 600000,
   "stallAction": "notify",
+  "retries": 0,
+  "retryBackoffMs": 2000,
   "agents": {
     "reviewer": { "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": ["read", "grep", "ls"] }
   }
@@ -289,6 +331,9 @@ Merged from JSON files (project wins over global):
 | `budgetGraceMs` | `60000` | Grace period between "wrap up" and the hard stop. |
 | `stallMs` | `600000` | No-event interval that counts as stalled (0 = off). |
 | `stallAction` | `"notify"` | `"abort"` stops a stalled worker instead of only reporting it. |
+| `budgetAction` | `"stop"` | `"ask"` pauses the run at the ceiling instead of stopping workers; raise it with `action=budget`. |
+| `retries` | `0` | Extra attempts after a failed worker (each one gets the failure in its brief). |
+| `retryBackoffMs` | `2000` | Wait before the first retry; doubles per attempt, capped at 5 minutes. |
 | `workerCommand` | *(auto)* | Override the pi executable used for workers. |
 | `stateDir` | `.pi/orchestra` | Where state, logs and prompts live. |
 | `widgetMaxLines` | `8` | Rows in the always-on widget before `+N more` (hint row excluded). |

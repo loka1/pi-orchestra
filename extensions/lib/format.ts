@@ -87,6 +87,7 @@ const GLYPHS: Record<string, string> = {
 	blocked: "⊘",
 	active: "●",
 	stalled: "⚠",
+	orphaned: "⚡",
 	abandoned: "◼",
 };
 
@@ -101,6 +102,7 @@ const PRIORITY: Record<string, number> = {
 	starting: 2,
 	timeout: 3,
 	failed: 4,
+	orphaned: 4.5,
 	lost: 5,
 	ready: 6,
 	pending: 7,
@@ -122,6 +124,8 @@ export function statusLabel(status: string, since?: string): string {
 			return since ? `${status} ${age(since)}` : status;
 		case "timeout":
 			return since ? `timeout ${age(since)}` : "timeout";
+		case "orphaned":
+			return "orphaned";
 		case "stalled":
 			return since ? `stalled ${age(since)}` : "stalled";
 		default:
@@ -160,6 +164,8 @@ export function statusLine(state: OrchestraState, run?: Run): string {
 	if (questions) parts.push(`${questions} question${questions === 1 ? "" : "s"}`);
 	if (ready) parts.push(`${ready} ready`);
 	if (stalled) parts.push(`${stalled} stalled`);
+	const orphans = dispatches.filter((dispatch) => dispatch.status === "orphaned").length;
+	if (orphans) parts.push(`${orphans} orphaned`);
 	if (timeout) parts.push(`${timeout} timeout`);
 	if (failed) parts.push(`${failed} failed`);
 	if (done) parts.push(`${done} done`);
@@ -291,8 +297,117 @@ export interface BrowseItem {
 	dispatchId?: string;
 	priority: number;
 	created: string;
-	/** Spend so far, used by the cost sort. */
+	/** Spend so far, used by the cost sort and `cost:` filters. */
 	cost?: number;
+	agent?: string;
+	model?: string;
+	turns?: number;
+}
+
+export interface FilterTerm {
+	/** Lowercased field name, e.g. "status". */
+	field?: string;
+	operator?: ":" | ">" | "<" | ">=" | "<=";
+	value: string;
+	/** The raw token, for error messages. */
+	raw: string;
+}
+
+const FILTER_FIELDS = new Set(["status", "agent", "kind", "run", "id", "task", "cost", "turns", "model"]);
+
+/**
+ * Split a query into field terms (`status:failed`, `cost:>0.1`) and free text.
+ * A `word:value` token is only a field term when the field is known, so
+ * `fix: the bug` still searches for text.
+ */
+export function parseFilter(query: string): { terms: FilterTerm[]; text: string[] } {
+	const terms: FilterTerm[] = [];
+	const text: string[] = [];
+	for (const raw of query.trim().split(/\s+/).filter(Boolean)) {
+		// `field:value`, `field:>0.1` and `field>0.1` all describe the same field term.
+		const match = /^([A-Za-z_]+)(?::(>=|<=|>|<)?|(>=|<=|>|<))(.+)$/.exec(raw);
+		if (!match || !FILTER_FIELDS.has((match[1] as string).toLowerCase())) {
+			text.push(raw.replace(/:$/, ""));
+			continue;
+		}
+		terms.push({
+			field: (match[1] as string).toLowerCase(),
+			operator: (match[2] ?? match[3] ?? ":") as FilterTerm["operator"],
+			value: match[4] as string,
+			raw,
+		});
+	}
+	return { terms, text };
+}
+
+export interface FilterableItem {
+	id: string;
+	kind: string;
+	status: string;
+	title: string;
+	meta: string;
+	runId: string;
+	taskId?: string;
+	dispatchId?: string;
+	agent?: string;
+	model?: string;
+	cost?: number;
+	turns?: number;
+}
+
+function compareValue(actual: number, operator: FilterTerm["operator"], expected: string): boolean {
+	const wanted = Number(expected);
+	if (Number.isNaN(wanted)) return false;
+	switch (operator) {
+		case ">":
+			return actual > wanted;
+		case "<":
+			return actual < wanted;
+		case ">=":
+			return actual >= wanted;
+		case "<=":
+			return actual <= wanted;
+		default:
+			return actual === wanted;
+	}
+}
+
+/** Structured + free-text match used by browseItems, task_list and worker_list. */
+export function matchesItem(item: FilterableItem, query: string): boolean {
+	const { terms, text } = parseFilter(query);
+	const hay = [item.title, item.id, item.meta, item.status, item.taskId, item.dispatchId, item.runId]
+		.filter(Boolean)
+		.join(" ")
+		.toLowerCase();
+	if (!text.every((token) => hay.includes(token.toLowerCase()))) return false;
+
+	return terms.every((term) => {
+		const value = term.value.toLowerCase();
+		switch (term.field) {
+			case "status":
+				return item.status.toLowerCase().includes(value);
+			case "agent":
+				return (item.agent ?? "").toLowerCase().includes(value);
+			case "model":
+				return (item.model ?? "").toLowerCase().includes(value);
+			case "kind":
+				return item.kind.toLowerCase() === value;
+			case "run":
+				return item.runId.toLowerCase().includes(value);
+			case "id":
+				return [item.id, item.taskId, item.dispatchId]
+					.filter(Boolean)
+					.some((candidate) => (candidate as string).toLowerCase().includes(value));
+			case "task":
+				return item.title.toLowerCase().includes(value);
+			case "cost":
+				return compareValue(item.cost ?? 0, term.operator, term.value);
+			case "turns":
+				return compareValue(item.turns ?? 0, term.operator, term.value);
+			default:
+				return hay.includes(value);
+		}
+	});
 }
 
 /** AND over whitespace-separated tokens, case-insensitive substring match. */
@@ -337,6 +452,9 @@ export function browseItems(
 				priority: statusPriority(status),
 				created: task.createdAt,
 				cost: dispatch?.usage.cost ?? 0,
+				agent: dispatch?.agent ?? task.agent,
+				model: dispatch ? formatModel(dispatch) : undefined,
+				turns: dispatch?.usage.turns,
 			});
 		}
 	} else if (scope === "workers") {
@@ -362,6 +480,9 @@ export function browseItems(
 				priority: statusPriority(dispatch.status),
 				created: dispatch.startedAt,
 				cost: dispatch.usage.cost,
+				agent: dispatch.agent,
+				model: formatModel(dispatch),
+				turns: dispatch.usage.turns,
 			});
 		}
 	} else {
@@ -383,7 +504,7 @@ export function browseItems(
 		}
 	}
 
-	const filtered = items.filter((item) => matchesQuery(query, [item.title, item.id, item.meta, item.status]));
+	const filtered = items.filter((item) => matchesItem(item, query));
 	if (sort === "cost") {
 		return filtered.sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0) || a.title.localeCompare(b.title));
 	}
@@ -506,7 +627,10 @@ export function runSummary(state: OrchestraState, run: Run): string {
 		`run ${run.id} "${run.name}" — ${run.status}`,
 		run.goal ? `goal: ${run.goal}` : undefined,
 		`tasks: ${tasks.length} (${done} done, ${failed} failed) · workers: ${dispatches.length} (${running} active)`,
-		`usage: ${usage.turns} turns · ↑${formatTokens(usage.input)} ↓${formatTokens(usage.output)} · ${formatCost(usage.cost)}`,
+		`usage: ${usage.turns} turns · ↑${formatTokens(usage.input)} ↓${formatTokens(usage.output)} · ${formatCost(usage.cost)}${
+			run.budgetUsd ? ` of ${formatCost(run.budgetUsd)}` : ""
+		}`,
+		run.budgetPaused ? `⏸ budget paused — ${run.budgetNote ?? "ceiling reached"}` : run.budgetNote,
 	]
 		.filter(Boolean)
 		.join("\n");

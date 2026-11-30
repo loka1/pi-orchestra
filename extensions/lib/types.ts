@@ -18,6 +18,7 @@ export type DispatchStatus =
 	| "stopped"
 	| "failed"
 	| "timeout"
+	| "orphaned" // the process is still alive, but it belongs to a previous coordinator
 	| "lost"; // state says running, but the process is gone (older session)
 
 export interface Run {
@@ -29,6 +30,10 @@ export interface Run {
 	budgetUsd?: number;
 	/** Set when the run hit its budget or was stopped as a whole. */
 	budgetNote?: string;
+	/** budgetAction "ask" hit the ceiling: live workers keep going, new ones wait. */
+	budgetPaused?: boolean;
+	/** Template the run was created from, for cost comparisons. */
+	template?: string;
 	createdAt: string;
 	updatedAt: string;
 }
@@ -88,6 +93,14 @@ export interface Dispatch {
 	resumedFrom?: string;
 	/** Dispatch this one repairs (fresh context, with the failure prepended). */
 	retryOf?: string;
+	/** git HEAD when the worker started, so its changes can be reviewed. */
+	baseCommit?: string;
+	/** 1-based attempt number; a repair dispatch carries the previous one + 1. */
+	attempt?: number;
+	/** Extra attempts allowed for this dispatch (0 or undefined = no retry). */
+	retries?: number;
+	/** Set while a retry is queued, so the coordinator can show it. */
+	retryAt?: string;
 	/** Why the coordinator stopped it, as opposed to the worker finishing. */
 	stopReason?: "budget" | "stall" | "user" | "timeout";
 	/** Human-readable explanation of the stop/budget event. */

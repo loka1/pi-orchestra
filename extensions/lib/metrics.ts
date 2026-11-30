@@ -35,6 +35,16 @@ export interface TimelinePoint {
 	cumTurns: number;
 }
 
+export interface MetricsDelta {
+	runId: string;
+	name: string;
+	createdAt: string;
+	cost: number;
+	turns: number;
+	toolCalls: number;
+	wallMs: number;
+}
+
 export interface RunMetrics {
 	runId: string;
 	name: string;
@@ -54,6 +64,8 @@ export interface RunMetrics {
 	};
 	dispatches: DispatchMetrics[];
 	timeline: TimelinePoint[];
+	/** The previous run with the same template (or name), when there is one. */
+	previous?: MetricsDelta;
 }
 
 const SPARK = "▁▂▃▄▅▆▇█";
@@ -91,7 +103,11 @@ function durationMs(startedAt: string, endedAt?: string): number | undefined {
 }
 
 /** All numbers a run produced, plus the order in which they arrived. */
-export function runMetrics(state: OrchestraState, runId: string): RunMetrics {
+export function runMetrics(
+	state: OrchestraState,
+	runId: string,
+	options: { withPrevious?: boolean } = {},
+): RunMetrics {
 	const run: Run | undefined = state.runs[runId];
 	const tasks = listTasks(state, runId);
 	const dispatches = listDispatches(state, runId);
@@ -151,6 +167,8 @@ export function runMetrics(state: OrchestraState, runId: string): RunMetrics {
 	const starts = rows.map((row) => Date.parse(row.startedAt)).filter((value) => !Number.isNaN(value));
 	const ends = rows.map((row) => Date.parse(row.endedAt ?? row.startedAt)).filter((value) => !Number.isNaN(value));
 
+	const previous = options.withPrevious === false ? undefined : previousRun(state, runId);
+
 	return {
 		runId,
 		name: run?.name ?? runId,
@@ -170,7 +188,46 @@ export function runMetrics(state: OrchestraState, runId: string): RunMetrics {
 		},
 		dispatches: rows,
 		timeline,
+		previous,
 	};
+}
+
+/** Same template when known, otherwise the same run name; older than `runId`. */
+function previousRun(state: OrchestraState, runId: string): MetricsDelta | undefined {
+	const run = state.runs[runId];
+	if (!run) return undefined;
+	const candidates = Object.values(state.runs)
+		.filter((other) => other.id !== runId && other.createdAt < run.createdAt)
+		.filter((other) => (run.template ? other.template === run.template : other.name === run.name))
+		.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+	const older = candidates[0];
+	if (!older) return undefined;
+	const other = runMetrics(state, older.id, { withPrevious: false });
+	return {
+		runId: older.id,
+		name: older.name,
+		createdAt: older.createdAt,
+		cost: other.totals.cost,
+		turns: other.totals.turns,
+		toolCalls: other.totals.toolCalls,
+		wallMs: other.totals.wallMs,
+	};
+}
+
+function signed(value: number, format: (input: number) => string): string {
+	if (value === 0) return "±0";
+	return `${value > 0 ? "+" : "−"}${format(Math.abs(value))}`;
+}
+
+/** One line comparing the run with its predecessor. */
+export function regressionLine(metrics: RunMetrics): string | undefined {
+	const previous = metrics.previous;
+	if (!previous) return undefined;
+	const cost = metrics.totals.cost - previous.cost;
+	const turns = metrics.totals.turns - previous.turns;
+	const tools = metrics.totals.toolCalls - previous.toolCalls;
+	const wall = metrics.totals.wallMs - previous.wallMs;
+	return `vs previous ${previous.name} (${new Date(previous.createdAt).toISOString().slice(0, 10)}): ${signed(cost, formatUsd)} cost · ${signed(turns, (input) => `${Math.round(input)}`)} turns · ${signed(tools, (input) => `${Math.round(input)}`)} tools · ${signed(wall, formatDuration)} wall`;
 }
 
 export function formatUsd(value: number): string {
@@ -198,6 +255,8 @@ export function metricsTable(metrics: RunMetrics): string {
 		`total: ${formatUsd(metrics.totals.cost)}${budget} · ${metrics.totals.turns} turns · ${metrics.totals.toolCalls} tools · ↑${metrics.totals.input} ↓${metrics.totals.output} tokens · wall ${formatDuration(metrics.totals.wallMs)}`,
 	);
 	if (metrics.totals.cost > 0) lines.push(`spend: ${sparkline(metrics.timeline.map((point) => point.cumCost))}`);
+	const regression = regressionLine(metrics);
+	if (regression) lines.push(regression);
 	if (metrics.dispatches.length === 0) {
 		lines.push("", "No workers yet.");
 		return lines.join("\n");
@@ -210,6 +269,79 @@ export function metricsTable(metrics: RunMetrics): string {
 		);
 	}
 	return lines.join("\n");
+}
+
+export interface ReportInput {
+	/** Extra sections supplied by the caller (diff stats, unresolved questions). */
+	notes?: string[];
+	/** Diff summary lines per dispatch, keyed by dispatch id. */
+	changes?: Record<string, string>;
+}
+
+/** Markdown report for a run: goal, task outcome, evidence, cost, changes. */
+export function runReport(state: OrchestraState, metrics: RunMetrics, input: ReportInput = {}): string {
+	const lines: string[] = [];
+	const run = state.runs[metrics.runId];
+	lines.push(`# ${metrics.name} — run report`);
+	lines.push("");
+	if (run?.goal) lines.push(`**Goal:** ${run.goal}`, "");
+	lines.push(
+		`**Status:** ${metrics.status} · **Tasks:** ${metrics.tasks} (${metrics.done} done, ${metrics.failed} failed) · **Cost:** ${formatUsd(metrics.totals.cost)}${metrics.budgetUsd ? ` of ${formatUsd(metrics.budgetUsd)}` : ""} · **Turns:** ${metrics.totals.turns} · **Wall:** ${formatDuration(metrics.totals.wallMs)}`,
+	);
+	const regression = regressionLine(metrics);
+	if (regression) lines.push("", `_${regression}_`);
+
+	const tasks = listTasks(state, metrics.runId);
+	lines.push("", "## Tasks", "", "| Task | Status | Agent | Dispatch | Turns | Cost |", "| --- | --- | --- | --- | --- | --- |");
+	for (const task of tasks) {
+		const dispatch = task.dispatchId ? state.dispatches[task.dispatchId] : undefined;
+		lines.push(
+			`| ${task.title.replace(/\|/g, "\\|")} | ${task.status} | ${dispatch?.agent ?? task.agent ?? "—"} | ${
+				dispatch ? `\`${dispatch.id.slice(-12)}\`` : "—"
+			} | ${dispatch?.usage.turns ?? 0} | ${formatUsd(dispatch?.usage.cost ?? 0)} |`,
+		);
+	}
+
+	const reported = metrics.dispatches.filter((row) => {
+		const dispatch = state.dispatches[row.id];
+		return Boolean(dispatch?.summary?.trim());
+	});
+	if (reported.length > 0) {
+		lines.push("", "## Outcome", "");
+		for (const row of reported) {
+			const dispatch = state.dispatches[row.id];
+			const task = dispatch?.taskId ? state.tasks[dispatch.taskId] : undefined;
+			const summary = (dispatch?.summary ?? "").trim();
+			const clipped = summary.length > 2000 ? `${summary.slice(0, 2000)}\n…[truncated]` : summary;
+			lines.push(`### ${task?.title ?? row.title}`, "", `\`${row.id.slice(-12)}\` · ${row.agent} · ${row.status} · ${formatUsd(row.cost)}`, "", clipped, "");
+		}
+	}
+
+	const failures = metrics.dispatches.filter((row) => row.status === "failed" || row.status === "timeout");
+	if (failures.length > 0) {
+		lines.push("## Failures", "");
+		for (const row of failures) {
+			lines.push(`- \`${row.id.slice(-12)}\` ${row.agent} (${row.status}): ${state.dispatches[row.id]?.error ?? "no error recorded"}`);
+		}
+		lines.push("");
+	}
+
+	const changes = Object.entries(input.changes ?? {});
+	if (changes.length > 0) {
+		lines.push("## Changes", "");
+		for (const [dispatchId, stat] of changes) {
+			lines.push(`\`${dispatchId.slice(-12)}\``, "", "```", stat.trim() || "(no changes)", "```", "");
+		}
+	}
+
+	if (input.notes && input.notes.length > 0) {
+		lines.push("## Notes", "");
+		for (const note of input.notes) lines.push(`- ${note}`);
+		lines.push("");
+	}
+
+	lines.push("---", `Generated by pi-orchestra · ${new Date().toISOString()}`);
+	return `${lines.join("\n").replace(/\n{3,}/g, "\n\n")}\n`;
 }
 
 /** One JSON object per line: a header, a row per worker, then the timeline. */

@@ -28,10 +28,13 @@ import { fileURLToPath } from "node:url";
 
 import { type AgentScope, discoverAgents, findAgent } from "./lib/agents.ts";
 import { type OrchestraConfig, DEFAULT_CONFIG, loadConfig, resolveStateDir } from "./lib/config.ts";
-import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, activeRun, archiveRuns, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, newId, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
+import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, activeRun, archiveRuns, pidAlive, pruneStore, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, killPid, listDispatches, listTasks, loadState, newId,
+	reconcileOrphans, setTaskDeps, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
 import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
-import { metricsJsonl, metricsTable, runMetrics } from "./lib/metrics.ts";
+import { metricsJsonl, metricsTable, runMetrics, runReport } from "./lib/metrics.ts";
+import { diffReport, gitDiff, gitHead, statText } from "./lib/git.ts";
+import { planRetry } from "./lib/retry.ts";
 import {
 	browseItems,
 	dispatchGlyph,
@@ -91,6 +94,10 @@ const COORDINATOR_ACTIONS = [
 	"search",
 	"metrics",
 	"export",
+	"prune",
+	"diff",
+	"budget",
+	"report",
 	"reset",
 ] as const;
 
@@ -200,6 +207,8 @@ interface Runtime {
 	budgetTimers: Map<string, NodeJS.Timeout[]>;
 	stallTimer?: NodeJS.Timeout;
 	stalled: Set<string>;
+	/** Dispatches whose process outlived a previous coordinator session. */
+	orphans: string[];
 	lastWidget?: string;
 	watchId?: string;
 	widgetMounted?: boolean;
@@ -229,6 +238,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		finalized: new Set(),
 		budgetTimers: new Map(),
 		stalled: new Set(),
+		orphans: [],
 		uiDirty: true,
 		agentScope: "both",
 	};
@@ -243,25 +253,51 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		markInterruptedDispatches();
 		runtime.ready = true;
 		startTimers();
+		if (runtime.orphans.length > 0) {
+			const ids = runtime.orphans.map(shortId).join(", ");
+			notify(
+				cwd ? (lastCtx ?? ({} as ExtensionContext)) : ({} as ExtensionContext),
+				`${runtime.orphans.length} worker(s) from a previous session are still running (${ids}). /orchestra stop <id> kills the process; /orchestra resume <id> continues its work.`,
+				"warning",
+			);
+		}
 		return runtime;
 	}
 
 	/** Dispatches left "running" by a previous coordinator process cannot be reached any more. */
 	function markInterruptedDispatches(): void {
-		let changed = false;
-		for (const dispatch of Object.values(runtime.state.dispatches)) {
-			if (isTerminalStatus(dispatch.status)) continue;
-			if (runtime.workers.has(dispatch.id)) continue;
-			dispatch.status = "lost";
-			dispatch.endedAt = nowIso();
-			dispatch.error = "Coordinator restarted; this worker's process is not attached to the current session.";
-			if (dispatch.taskId && runtime.state.tasks[dispatch.taskId]?.status === "running") {
+		const detached = Object.values(runtime.state.dispatches).filter(
+			(dispatch: Dispatch) => !isTerminalStatus(dispatch.status) && !runtime.workers.has(dispatch.id),
+		);
+		const { orphaned, lost } = reconcileOrphans(runtime.state);
+		runtime.orphans = [];
+		let changed = detached.length > 0;
+		if (orphaned.length > 0) {
+			runtime.orphans = orphaned;
+			// Nothing to attach to, so the task is not "running" in this session any more.
+			for (const id of orphaned) {
+				const dispatch = runtime.state.dispatches[id];
+				if (!dispatch?.taskId) continue;
 				const task = runtime.state.tasks[dispatch.taskId];
-				task.status = "failed";
-				task.error = "Worker lost after coordinator restart.";
-				task.updatedAt = nowIso();
+				if (task && task.status === "running") {
+					task.status = "pending";
+					task.dispatchId = undefined;
+					task.error = `Worker ${dispatch.id} is orphaned (pid ${dispatch.pid ?? "?"}).`;
+					task.updatedAt = nowIso();
+				}
 			}
-			changed = true;
+		}
+		if (lost.length > 0) {
+			for (const id of lost) {
+				const dispatch = runtime.state.dispatches[id];
+				if (!dispatch?.taskId) continue;
+				const task = runtime.state.tasks[dispatch.taskId];
+				if (task && task.status === "running") {
+					task.status = "failed";
+					task.error = "Worker lost after coordinator restart.";
+					task.updatedAt = nowIso();
+				}
+			}
 		}
 		// The dispatch is authoritative: a task must not keep a "failed" glyph after its
 		// worker settled, nor stay "running" after its worker timed out or was stopped.
@@ -655,10 +691,24 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		if (!budget || budget <= 0) return false;
 		const usage = totalUsage(runtime.state, run.id);
 		if (usage.cost <= budget) return false;
+		const ask = runtime.config.budgetAction === "ask";
 		const note = `Run budget exhausted: $${usage.cost.toFixed(4)} > $${budget.toFixed(2)}.`;
-		if (run.budgetNote === note) return true;
+		if (run.budgetNote === note && run.budgetPaused === ask) return true;
 		run.budgetNote = note;
 		run.updatedAt = nowIso();
+		if (ask) {
+			// Pause: live workers finish what they are doing, nothing new starts.
+			run.budgetPaused = true;
+			persist();
+			if (lastCtx) {
+				notify(
+					lastCtx,
+					`${note} Live workers keep running; new ones are paused. Raise it with orchestra action=budget usd=<n>.`,
+					"warning",
+				);
+			}
+			return true;
+		}
 		for (const dispatch of liveDispatches(runtime.state, run.id)) {
 			void stopDispatch(dispatch, "budget", note);
 		}
@@ -698,7 +748,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 
 	/** Create a run and its tasks from a parsed template, wiring deps by title. */
 	function applyTemplate(template: RunTemplate, name?: string, goal?: string): { run: ReturnType<typeof createRun>; created: Task[] } {
-		const run = createRun(runtime.state, { name: name ?? template.name, goal: goal ?? template.goal });
+		const run = createRun(runtime.state, {
+			name: name ?? template.name,
+			goal: goal ?? template.goal,
+			template: template.name,
+		});
 		const ids = new Map<string, string>();
 		const created: Task[] = [];
 		for (const item of template.tasks) {
@@ -740,6 +794,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		resumeFrom?: Dispatch;
 		retryOf?: Dispatch;
 		message?: string;
+		retries?: number;
 	}): Promise<{ dispatch: Dispatch; worker: WorkerProcess }> {
 		const cwd = runtime.cwd;
 		const live = liveDispatches(runtime.state, activeRun(runtime.state)?.id);
@@ -751,7 +806,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 
 		const run = runOf(runtime.state);
 		if (checkRunBudget(run)) {
-			throw new Error(`${run.budgetNote} Archive the run, raise budgetUsdPerRun, or start a new run.`);
+			throw new Error(
+				run.budgetPaused
+					? `${run.budgetNote} The run is paused: raise it with orchestra action=budget usd=<n>.`
+					: `${run.budgetNote} Archive the run, raise budgetUsdPerRun, or start a new run.`,
+			);
 		}
 		let task: Task | undefined;
 		if (input.taskId) {
@@ -828,6 +887,10 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			sessionId,
 			resumedFrom: input.resumeFrom?.id,
 			retryOf: input.retryOf?.id,
+			// A retry continues the same work, so keep the original base commit.
+			baseCommit: input.retryOf?.baseCommit ?? gitHead(cwd),
+			attempt: (input.retryOf?.attempt ?? 0) + 1,
+			retries: input.retries ?? input.retryOf?.retries ?? runtime.config.retries,
 			keepOpen: runtime.config.keepOpen,
 		});
 
@@ -975,6 +1038,38 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		].join("\n");
 	}
 
+	/** Queue a repair dispatch when the policy allows one. */
+	function scheduleRetry(dispatch: Dispatch): void {
+		const decision = planRetry(dispatch, runtime.config, { runExhausted: Boolean(dispatch.budgetUsd) });
+		if (!decision.retry) return;
+		dispatch.retryAt = new Date(Date.now() + decision.delayMs).toISOString();
+		persist();
+		if (lastCtx) {
+			notify(lastCtx, `Retrying ${dispatch.id} (${decision.reason}) after ${dispatch.status}.`);
+		}
+		const timer = setTimeout(() => {
+			const current = runtime.state.dispatches[dispatch.id];
+			if (!current) return;
+			current.retryAt = undefined;
+			void startWorker({
+				ctx: lastCtx as ExtensionContext,
+				spec: current.spec,
+				agentName: current.agent,
+				taskId: current.taskId,
+				model: current.model,
+				provider: current.provider,
+				thinking: current.thinking,
+				tools: current.tools,
+				budgetUsd: current.budgetUsd,
+				budgetMs: current.budgetMs,
+				retryOf: current,
+			}).catch((error) => {
+				if (lastCtx) notify(lastCtx, `Retry of ${current.id} failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+			});
+		}, decision.delayMs);
+		timer.unref?.();
+	}
+
 	/** Prompt for a repair attempt: the old failure is part of the brief. */
 	function retryPreamble(
 		dispatch: Dispatch,
@@ -1070,6 +1165,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			runtime.workers.delete(dispatchId);
 		}
 
+		// Queue a repair dispatch before the wake-up, so the report can mention it.
+		scheduleRetry(dispatch);
+
 		if (runtime.config.notifyOnSettle) {
 			const task = dispatch.taskId ? runtime.state.tasks[dispatch.taskId] : undefined;
 			wake(dispatchReport(dispatch, task, text), "orchestra", {
@@ -1112,14 +1210,25 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			dispatch: Type.Optional(Type.String()),
 			questionId: Type.Optional(Type.String()),
 			answer: Type.Optional(Type.String()),
-			status: Type.Optional(Type.String()),
-			deps: Type.Optional(Type.Array(Type.String())),
+			status: Type.Optional(Type.String({ description: "task_update: new status." })),
+			deps: Type.Optional(
+				Type.Array(Type.String(), {
+					description: "task_update: replace a task's dependencies (cycles and unknown ids are refused).",
+				}),
+			),
 			timeoutMs: Type.Optional(Type.Number()),
 			tailLines: Type.Optional(Type.Number()),
 			keep: Type.Optional(Type.Number({ description: "archive: how many of the newest runs to keep (default 5)." })),
 			format: Type.Optional(
-				StringEnum(["jsonl", "json"] as const, { description: "export: file format (default jsonl)." }),
+				StringEnum(["jsonl", "json", "md"] as const, {
+					description: "export: file format (default jsonl); report: md writes exports/<runId>.md.",
+				}),
 			),
+			days: Type.Optional(
+				Type.Number({ description: "prune: delete archived runs and orphaned files older than this many days (default 30)." }),
+			),
+			dryRun: Type.Optional(Type.Boolean({ description: "prune: report what would be deleted without deleting." })),
+			// action=budget reuses `budgetUsd`.
 			budgetUsd: Type.Optional(
 				Type.Number({ description: "Cost ceiling in USD for this worker (worker_start) or run (run_create)." }),
 			),
@@ -1134,6 +1243,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			),
 			retryOf: Type.Optional(
 				Type.String({ description: "worker_start: repair this dispatch — reuse its spec/agent/tools and prepend the failure." }),
+			),
+			retries: Type.Optional(
+				Type.Number({ description: "worker_start: extra attempts after a failure (0 = none, default from config)." }),
 			),
 			filter: Type.Optional(
 				Type.String({ description: "Only rows matching this text (title, id, agent or status). Used by status/task_list/worker_list." }),
@@ -1254,17 +1366,24 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				}
 
 				case "task_update": {
-					if (!params.taskId || !params.status) throw new Error("task_update requires taskId and status.");
+					if (!params.taskId) throw new Error("task_update requires taskId.");
 					const task = runtime.state.tasks[params.taskId];
 					if (!task) throw new Error(`Unknown task ${params.taskId}.`);
-					const allowed = ["pending", "ready", "running", "done", "failed", "blocked"];
-					if (!allowed.includes(params.status)) throw new Error(`status must be one of ${allowed.join(", ")}.`);
-					task.status = params.status as Task["status"];
+					if (params.deps) setTaskDeps(runtime.state, task.id, params.deps);
+					if (params.status) {
+						const allowed = ["pending", "ready", "running", "done", "failed", "blocked"];
+						if (!allowed.includes(params.status)) throw new Error(`status must be one of ${allowed.join(", ")}.`);
+						task.status = params.status as Task["status"];
+						if (task.status !== "blocked") task.error = undefined;
+					} else if (!params.deps) {
+						throw new Error("task_update requires status or deps.");
+					}
 					if (params.description) task.description = params.description;
 					task.updatedAt = nowIso();
 					refreshTaskReadiness(runtime.state);
 					persist();
-					return textResult(`Task ${task.id} is now ${task.status}.`);
+					const depsNote = params.deps ? ` deps: ${task.deps.map(shortId).join(", ") || "none"}` : "";
+					return textResult(`Task ${task.id} is now ${task.status}.${depsNote}`);
 				}
 
 				case "worker_start": {
@@ -1289,6 +1408,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						budgetMs: params.budgetMs,
 						retryOf: params.retryOf ? requireDispatch(params.retryOf) : undefined,
 						message: params.message,
+						retries: params.retries,
 					});
 					return textResult(
 						`${dispatchGlyph(dispatch)} Started ${dispatch.agent} worker ${dispatch.id} (pid ${dispatch.pid ?? "?"}) model=${formatModel(dispatch)}.${dispatch.modelNote ? `\nNote: ${dispatch.modelNote}` : ""} End your turn or use orchestra_wait; you will be woken when it settles.`,
@@ -1349,7 +1469,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 							dispatch.budgetUsd ? ` · budget $${dispatch.budgetUsd}` : ""
 						}${dispatch.budgetMs ? ` · ${Math.round(dispatch.budgetMs / 1000)}s` : ""}`,
 						`activity: last event ${dispatch.lastEventAt ?? "?"}${dispatch.stalledAt ? ` · ⚠ stalled since ${dispatch.stalledAt}` : ""}`,
-						dispatch.error ? `error: ${dispatch.error}` : "",
+						dispatch.retryAt ? `retry: queued for ${dispatch.retryAt} (attempt ${(dispatch.attempt ?? 1) + 1})` : "",
+		dispatch.error ? `error: ${dispatch.error}` : "",
 						"",
 						"## Spec",
 						dispatch.spec,
@@ -1375,6 +1496,10 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				case "worker_stop": {
 					const dispatch = requireDispatch(params.dispatch);
 					const worker = runtime.workers.get(dispatch.id);
+					if (!worker && dispatch.pid && pidAlive(dispatch.pid)) {
+						killPid(dispatch.pid, "SIGTERM");
+						dispatch.error = `Sent SIGTERM to orphaned process ${dispatch.pid}.`;
+					}
 					dispatch.status = "stopped";
 					dispatch.stopReason ??= "user";
 					dispatch.stopNote ??= "Stopped by the coordinator.";
@@ -1482,6 +1607,80 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						cost: metrics.totals.cost,
 						turns: metrics.totals.turns,
 					});
+				}
+
+				case "diff": {
+					const dispatch = requireDispatch(params.dispatch);
+					const base = dispatch.baseCommit;
+					const summary = gitDiff(ctx.cwd, base, { maxLines: params.tailLines ?? 600 });
+					return textResult(
+						diffReport(summary, `dispatch ${dispatch.id} (${dispatch.agent}, ${dispatch.status})`),
+						{ dispatchId: dispatch.id, baseCommit: base, files: summary?.files ?? [] },
+					);
+				}
+
+				case "report": {
+					const run = params.runId ? runtime.state.runs[params.runId] : (activeRun(runtime.state) ?? undefined);
+					if (!run) throw new Error("No run to report on. Pass runId or create a run first.");
+					const metrics = runMetrics(runtime.state, run.id);
+					const changes: Record<string, string> = {};
+					for (const dispatch of listDispatches(runtime.state, run.id)) {
+						if (!dispatch.baseCommit) continue;
+						const summary = gitDiff(ctx.cwd, dispatch.baseCommit, { maxLines: 0 });
+						if (summary && summary.files.length > 0) changes[dispatch.id] = statText(summary);
+					}
+					const text = runReport(runtime.state, metrics, { changes });
+					if (params.format === "md" || params.format === undefined) {
+						const paths = storePaths(runtime.root);
+						mkdirSync(paths.exportsDir, { recursive: true });
+						const file = join(paths.exportsDir, `${run.id}.md`);
+						writeFileSync(file, text, "utf8");
+						return textResult(`${text}\n\n_written to ${file}_`, { path: file, runId: run.id });
+					}
+					return textResult(text, { runId: run.id });
+				}
+
+				case "budget": {
+					const run = params.runId ? runtime.state.runs[params.runId] : (activeRun(runtime.state) ?? undefined);
+					if (!run) throw new Error("No run to budget. Pass runId or create a run first.");
+					const usage = totalUsage(runtime.state, run.id);
+					if (params.budgetUsd === undefined) {
+						const ceiling = run.budgetUsd ?? runtime.config.budgetUsdPerRun;
+						return textResult(
+							`${run.name}: spent ${formatCost(usage.cost)}${ceiling ? ` of ${formatCost(ceiling)}` : " (no ceiling)"}${
+								run.budgetPaused ? " · paused" : ""
+							}${run.budgetNote ? `\n${run.budgetNote}` : ""}\nRaise it with action=budget budgetUsd=<n>.`,
+						);
+					}
+					run.budgetUsd = params.budgetUsd;
+					run.budgetPaused = false;
+					run.budgetNote = undefined;
+					run.updatedAt = nowIso();
+					persist();
+					refreshUI(ctx);
+					return textResult(
+						`${run.name}: ceiling is now ${formatCost(params.budgetUsd)} (spent ${formatCost(usage.cost)}).${
+							run.budgetPaused ? "" : " New workers may start again."
+						}`,
+					);
+				}
+
+				case "prune": {
+					const result = pruneStore(runtime.root, runtime.state, {
+						days: params.days,
+						dryRun: params.dryRun,
+					});
+					const kb = Math.round(result.bytes / 1024);
+					const verb = result.dryRun ? "Would remove" : "Removed";
+					if (result.files.length === 0) {
+						return textResult(`Nothing older than ${result.days} days to prune.`, { days: result.days });
+					}
+					return textResult(
+						`${verb} ${result.files.length} item(s) (~${kb} KB) older than ${result.days} days${
+							result.runs.length ? `, including ${result.runs.length} archived run(s)` : ""
+						}.${result.dryRun ? " Dry run: nothing was deleted." : ""}`,
+						{ ...result, dryRun: Boolean(params.dryRun) },
+					);
 				}
 
 				case "export": {
@@ -1781,6 +1980,12 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			);
 			if (dispatch.error) lines.push(`error: ${dispatch.error}`);
 			if (dispatch.summary) lines.push("", "## Report", dispatch.summary);
+			if (dispatch.baseCommit) {
+				const summary = gitDiff(runtime.cwd, dispatch.baseCommit, { maxLines: 0 });
+				if (summary && summary.files.length > 0) {
+					lines.push("", "## Changes (press D in the list for the diff)", summary.stat);
+				}
+			}
 			const entries = readTranscript(logPath(dispatch.id), transcriptLimit);
 			lines.push(
 				"",
@@ -1803,11 +2008,12 @@ function registerCoordinator(pi: ExtensionAPI): void {
 	async function showDetail(
 		ctx: ExtensionContext,
 		item: Parameters<typeof detailLines>[0],
-		options: { transcriptLimit?: number } = {},
+		options: { transcriptLimit?: number; lines?: () => string[]; title?: string } = {},
 	): Promise<void> {
 		const transcriptLimit = options.transcriptLimit ?? 60;
+		const body = options.lines ?? (() => detailLines(item, transcriptLimit));
 		if (ctx.mode !== "tui") {
-			notify(ctx, detailLines(item, transcriptLimit).join("\n"));
+			notify(ctx, body().join("\n"));
 			return;
 		}
 		await ctx.ui.custom<void>((tui, theme, keybindings, done) =>
@@ -1817,8 +2023,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				keybindings as never,
 				() => done(undefined),
 				{
-					title: detailTitle(item as never),
-					lines: () => detailLines(item, transcriptLimit),
+					title: options.title ?? detailTitle(item as never),
+					lines: body,
 					// The full-log pager opens at the tail and follows; a normal detail starts at the top.
 					follow: transcriptLimit > 200,
 					onMount: (repaint) => {
@@ -1877,6 +2083,20 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			if (result.kind === "log") {
 				session.selectedId = result.item.id;
 				await showDetail(ctx, result.item, { transcriptLimit: 5000 });
+				continue;
+			}
+			if (result.kind === "diff") {
+				session.selectedId = result.item.id;
+				const dispatch = dispatchFor(result.item);
+				if (!dispatch) {
+					notify(ctx, "That item has no worker yet, so there are no changes to show.", "warning");
+					continue;
+				}
+				const summary = gitDiff(ctx.cwd, dispatch.baseCommit, { maxLines: 2000 });
+				await showDetail(ctx, result.item, {
+					title: `diff — ${shortId(dispatch.id)} ${dispatch.agent}`,
+					lines: () => diffReport(summary, `dispatch ${dispatch.id} (${dispatch.agent})`).split("\n"),
+				});
 				continue;
 			}
 
@@ -2232,6 +2452,81 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					);
 					return;
 				}
+				case "diff": {
+					const target = arg.trim();
+					if (!target) {
+						notify(ctx, "Usage: /orchestra diff <dispatch id>", "error");
+						return;
+					}
+					const dispatch = requireDispatch(target);
+					const summary = gitDiff(ctx.cwd, dispatch.baseCommit);
+					notify(ctx, diffReport(summary, `dispatch ${dispatch.id} (${dispatch.agent}, ${dispatch.status})`));
+					return;
+				}
+
+				case "report": {
+					const run = activeRun(runtime.state);
+					if (!run) {
+						notify(ctx, "No active run to report on.", "warning");
+						return;
+					}
+					const metrics = runMetrics(runtime.state, run.id);
+					const changes: Record<string, string> = {};
+					for (const dispatch of listDispatches(runtime.state, run.id)) {
+						if (!dispatch.baseCommit) continue;
+						const summary = gitDiff(ctx.cwd, dispatch.baseCommit, { maxLines: 0 });
+						if (summary && summary.files.length > 0) changes[dispatch.id] = statText(summary);
+					}
+					const text = runReport(runtime.state, metrics, { changes });
+					const paths = storePaths(runtime.root);
+					mkdirSync(paths.exportsDir, { recursive: true });
+					const file = join(paths.exportsDir, `${run.id}.md`);
+					writeFileSync(file, text, "utf8");
+					notify(ctx, text, undefined);
+					notify(ctx, `Report written to ${file}`);
+					return;
+				}
+				case "budget": {
+					const run = activeRun(runtime.state);
+					if (!run) {
+						notify(ctx, "No active run to budget.", "warning");
+						return;
+					}
+					const usage = totalUsage(runtime.state, run.id);
+					const ceiling = Number(arg.trim());
+					if (!arg.trim() || !Number.isFinite(ceiling) || ceiling <= 0) {
+						notify(
+							ctx,
+							`${run.name}: spent ${formatCost(usage.cost)}${run.budgetUsd ? ` of ${formatCost(run.budgetUsd)}` : " (no ceiling)"}${
+								run.budgetPaused ? " · paused" : ""
+							}\nUsage: /orchestra budget <usd>`,
+						);
+						return;
+					}
+					run.budgetUsd = ceiling;
+					run.budgetPaused = false;
+					run.budgetNote = undefined;
+					run.updatedAt = nowIso();
+					persist();
+					refreshUI(ctx);
+					notify(ctx, `${run.name}: ceiling is now ${formatCost(ceiling)} (spent ${formatCost(usage.cost)}).`);
+					return;
+				}
+				case "prune": {
+					const dryRun = /--dry-run|dry/.test(arg);
+					const days = Number(arg.replace(/--\S+/g, "").trim() || 30);
+					const result = pruneStore(runtime.root, runtime.state, {
+						days: Number.isFinite(days) ? days : 30,
+						dryRun,
+					});
+					notify(
+						ctx,
+						result.files.length === 0
+							? `Nothing older than ${result.days} days.`
+							: `${dryRun ? "Would remove" : "Removed"} ${result.files.length} item(s) (~${Math.round(result.bytes / 1024)} KB) older than ${result.days} days.`,
+					);
+					return;
+				}
 				case "archive": {
 					const keep = Number(arg.trim() || 5);
 					const result = archiveRuns(runtime.root, runtime.state, { keep: Number.isFinite(keep) ? keep : 5 });
@@ -2265,7 +2560,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				default:
 					notify(
 						ctx,
-						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|resume <id> [msg]|retry <id> [note]|broadcast <msg>|metrics|export [json]|questions|config]",
+						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|resume <id> [msg]|retry <id> [note]|broadcast <msg>|metrics|export [json]|prune [days]|questions|config]",
 						"error",
 					);
 			}
