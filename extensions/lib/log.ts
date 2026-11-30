@@ -7,6 +7,8 @@
 
 import { existsSync, readFileSync } from "node:fs";
 
+import { redact } from "./redact.ts";
+
 export interface LogEntry {
 	kind: "text" | "tool" | "result" | "error" | "start" | "settle";
 	text: string;
@@ -113,7 +115,7 @@ export function readTranscript(logPath: string, maxEntries = 40): LogEntry[] {
 }
 
 export function transcriptText(entries: LogEntry[]): string {
-	return entries
+	return redact(entries
 		.map((entry) => {
 			switch (entry.kind) {
 				case "tool":
@@ -130,5 +132,5 @@ export function transcriptText(entries: LogEntry[]): string {
 					return entry.text;
 			}
 		})
-		.join("\n");
+		.join("\n"));
 }

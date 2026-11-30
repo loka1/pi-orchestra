@@ -26,7 +26,8 @@ import {
 	storePaths,
 } from "../extensions/lib/state.ts";
 import { pendingQuestions, postQuestion, readAnswer, waitForAnswer, writeAnswer } from "../extensions/lib/mail.ts";
-import { readTranscript, transcriptText } from "../extensions/lib/log.ts";
+import { readTranscript, renderLogLine, transcriptText } from "../extensions/lib/log.ts";
+import { redact, redactRecord } from "../extensions/lib/redact.ts";
 import {
 	browseItems,
 	effectiveTask,
@@ -419,6 +420,25 @@ await test("model list output is parsed strictly", () => {
 	// The header row is not a model.
 	assert.ok(!rows.some((row) => row.provider === "provider"));
 	assert.deepEqual(parseModelList(""), []);
+});
+
+await test("credentials are redacted before they reach logs or reports", () => {
+	assert.match(redact("key sk-proj-abcdefghijklmnopqrstuvwx"), /sk-\*\*\*REDACTED\*\*\*$/);
+	assert.match(redact("npm_AAAAAAAAAAAAAAAAAAAA"), /npm_\*\*\*REDACTED\*\*\*/);
+	assert.equal(redact("token=ghp_0123456789abcdefghij"), "token=gh*_***REDACTED***");
+	assert.equal(redact("Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456"), "Authorization: Bearer ***REDACTED***");
+	assert.equal(redact('{"api_key": "abcd1234efgh5678"}'), '{"api_key": "***REDACTED***"}');
+	assert.equal(redact("nothing to see here"), "nothing to see here");
+	// Structured values are scrubbed, keys are kept.
+	const record = redactRecord({ message: { content: [{ type: "text", text: "ghp_0123456789abcdefghij" }] } });
+	assert.match(JSON.stringify(record), /REDACTED/);
+	assert.match(JSON.stringify(record), /"type":"text"/);
+	// Log rendering is a second line of defence for logs written before this existed.
+	const line = JSON.stringify({
+		type: "message_end",
+		message: { role: "assistant", content: [{ type: "text", text: "token=ghp_0123456789abcdefghij" }] },
+	});
+	assert.match(transcriptText([renderLogLine(line)]), /REDACTED/);
 });
 
 await test("worker invocation resolves to a runnable command", () => {

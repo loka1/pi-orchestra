@@ -14,6 +14,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import { appendFileSync, mkdirSync } from "node:fs";
 import * as path from "node:path";
+import { redact } from "./redact.ts";
 import { emptyUsage, type DispatchUsage } from "./types.ts";
 
 export interface PiInvocation {
@@ -305,7 +306,8 @@ export class WorkerProcess {
 
 		if (this.logPath) {
 			try {
-				appendFileSync(this.logPath, `${line}\n`);
+				// Redact before the secret ever reaches disk.
+				appendFileSync(this.logPath, `${redact(line)}\n`);
 			} catch {
 				// Logging is best effort and must never break a dispatch.
 			}

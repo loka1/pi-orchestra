@@ -63,6 +63,7 @@ import {
 	resolveExtensions,
 	resolveModelChoice,
 } from "./lib/providers.ts";
+import { redact } from "./lib/redact.ts";
 import { type PiInvocation, WorkerProcess, getPiInvocation } from "./lib/worker.ts";
 
 const COORDINATOR_ACTIONS = [
@@ -721,7 +722,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 
 		const text = await worker.lastText();
 		dispatch.usage = { ...worker.usage };
-		dispatch.summary = text || undefined;
+		dispatch.summary = text ? redact(text) : undefined;
 		dispatch.endedAt = nowIso();
 		dispatch.settledAt = worker.settled ? nowIso() : undefined;
 		dispatch.exitCode = worker.exitCode;
@@ -736,7 +737,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			dispatch.status = "stopped";
 		} else {
 			dispatch.status = "failed";
-			dispatch.error ??= worker.getStderr().trim().split("\n").slice(-3).join("\n") || "Worker exited before settling.";
+			dispatch.error ??=
+				redact(worker.getStderr().trim().split("\n").slice(-3).join("\n")) || "Worker exited before settling.";
 		}
 
 		if (dispatch.taskId) {
