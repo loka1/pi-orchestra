@@ -64,6 +64,7 @@ import {
 	resolveModelChoice,
 } from "./lib/providers.ts";
 import { redact } from "./lib/redact.ts";
+import { type RunTemplate, findTemplate, listTemplates } from "./lib/templates.ts";
 import { type PiInvocation, WorkerProcess, getPiInvocation } from "./lib/worker.ts";
 
 const COORDINATOR_ACTIONS = [
@@ -534,6 +535,36 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		}
 	}
 
+	/** Create a run and its tasks from a parsed template, wiring deps by title. */
+	function applyTemplate(template: RunTemplate, name?: string, goal?: string): { run: ReturnType<typeof createRun>; created: Task[] } {
+		const run = createRun(runtime.state, { name: name ?? template.name, goal: goal ?? template.goal });
+		const ids = new Map<string, string>();
+		const created: Task[] = [];
+		for (const item of template.tasks) {
+			const deps: string[] = [];
+			for (const depTitle of item.deps) {
+				const id = ids.get(depTitle) ?? ids.get(depTitle.toLowerCase());
+				if (!id) {
+					throw new Error(
+						`Template task "${item.title}" depends on "${depTitle}", which must be defined earlier in the template.`,
+					);
+				}
+				deps.push(id);
+			}
+			const task = createTask(runtime.state, {
+				runId: run.id,
+				title: item.title,
+				description: item.description,
+				agent: item.agent ?? template.agent,
+				deps,
+			});
+			ids.set(item.title, task.id);
+			ids.set(item.title.toLowerCase(), task.id);
+			created.push(task);
+		}
+		return { run, created };
+	}
+
 	async function startWorker(input: {
 		ctx: ExtensionContext;
 		spec: string;
@@ -814,6 +845,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			timeoutMs: Type.Optional(Type.Number()),
 			tailLines: Type.Optional(Type.Number()),
 			keep: Type.Optional(Type.Number({ description: "archive: how many of the newest runs to keep (default 5)." })),
+			template: Type.Optional(
+				Type.String({ description: "run_create: build the run and its tasks from .pi/orchestra/templates/<name>.md." }),
+			),
 			filter: Type.Optional(
 				Type.String({ description: "Only rows matching this text (title, id, agent or status). Used by status/task_list/worker_list." }),
 			),
@@ -847,6 +881,26 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				}
 
 				case "run_create": {
+					if (params.template) {
+						const template = findTemplate(ctx.cwd, params.template);
+						if (!template) {
+							const available = listTemplates(ctx.cwd).map((entry) => entry.name);
+							throw new Error(
+								`Unknown template "${params.template}". Available: ${available.length > 0 ? available.join(", ") : "none (add .pi/orchestra/templates/<name>.md)"}.`,
+							);
+						}
+						const { run, created } = applyTemplate(template, params.name, params.goal);
+						persist();
+						const lines = [
+							`Created run ${run.id} "${run.name}" from template "${template.name}" (${created.length} task(s)).`,
+							...created.map(
+								(task) => `  ${shortId(task.id)} ${task.status.padEnd(7)} ${task.title}${task.agent ? ` [${task.agent}]` : ""}`,
+							),
+							"",
+							"Start the ready ones with action=worker_start taskId=<id>.",
+						];
+						return textResult(lines.join("\n"), { runId: run.id, tasks: created.map((task) => task.id) });
+					}
 					const run = createRun(runtime.state, { name: params.name, goal: params.goal });
 					persist();
 					return textResult(`Created run ${run.id} "${run.name}".`, { runId: run.id });
@@ -1569,6 +1623,42 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					notify(ctx, `Stopped ${dispatch.id}.`, "info");
 					return;
 				}
+				case "templates": {
+					const templates = listTemplates(ctx.cwd);
+					notify(
+						ctx,
+						templates.length === 0
+							? "No templates. Add .pi/orchestra/templates/<name>.md (or ~/.pi/agent/orchestra/templates/)."
+							: templates.map((template) => `${template.name} — ${template.tasks.length} task(s) · ${template.path}`).join("\n"),
+					);
+					return;
+				}
+				case "template": {
+					const name = arg.trim();
+					if (!name) {
+						const templates = listTemplates(ctx.cwd);
+						notify(
+							ctx,
+							templates.length === 0
+								? "No templates. Add .pi/orchestra/templates/<name>.md."
+								: `Usage: /orchestra template <name>\n${templates.map((template) => `  ${template.name} (${template.tasks.length} tasks)`).join("\n")}`,
+						);
+						return;
+					}
+					const template = findTemplate(ctx.cwd, name);
+					if (!template) {
+						notify(ctx, `Unknown template "${name}". /orchestra templates to list them.`, "error");
+						return;
+					}
+					const { run, created } = applyTemplate(template);
+					persist();
+					notify(
+						ctx,
+						`Created run "${run.name}" with ${created.length} task(s): ${created.map((task) => task.title).join(" · ")}`,
+					);
+					refreshUI(ctx);
+					return;
+				}
 				case "grep": {
 					const query = arg.trim();
 					if (!query) {
@@ -1622,7 +1712,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				default:
 					notify(
 						ctx,
-						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|questions|config]",
+						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|questions|config]",
 						"error",
 					);
 			}

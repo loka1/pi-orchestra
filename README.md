@@ -133,6 +133,36 @@ The always-on widget is deliberately small: it renders the top
 `widgetMaxLines` rows plus `+N more · /orchestra browse`, and collapses settled
 tasks into a counter unless `widgetShowSettled` is on.
 
+## Templates
+
+A run usually starts with the same shape: implement, then review; or split a
+migration across three workers. Put that shape in
+`.pi/orchestra/templates/<name>.md` (or `~/.pi/agent/orchestra/templates/`) and
+create the whole run in one call.
+
+```markdown
+# Review squad
+goal: Land a change, then have an independent reviewer check it.
+agent: worker
+
+## Implement the change
+spec: Implement the task, run the project's checks, report files and evidence.
+
+## Review the change
+deps: Implement the change
+agent: reviewer
+```
+
+```text
+/orchestra template review-squad          # or: orchestra action=run_create template=review-squad
+```
+
+A `## Heading` is a task title; `spec:`, `agent:`, `model:`, `thinking:` and
+`deps:` come from its first lines (deps name earlier task titles), everything
+else becomes the spec. A template with no tasks is ignored, and a missing
+dependency fails with the task that asked for it. `config/templates/` ships a
+ready-made `review-squad.md`.
+
 ## Configuration
 
 Merged from JSON files (project wins over global):

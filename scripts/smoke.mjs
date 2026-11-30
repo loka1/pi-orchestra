@@ -55,6 +55,7 @@ import {
 } from "../extensions/lib/providers.ts";
 import { getPiInvocation } from "../extensions/lib/worker.ts";
 import { DEFAULT_CONFIG, loadConfig, resolveStateDir } from "../extensions/lib/config.ts";
+import { findTemplate, listTemplates, parseTemplate, templateDirs } from "../extensions/lib/templates.ts";
 
 const root = mkdtempSync(join(tmpdir(), "orchestra-smoke-"));
 const failures = [];
@@ -521,6 +522,57 @@ await test("transcripts are searchable, with line numbers and scope", () => {
 	assert.equal(searchLogs(dir, "nothing")[0].dispatchId, "dispatch_b");
 	assert.equal(searchLogs(dir, "passing", { limit: 0 }).length, 0);
 	rmSync(dir, { recursive: true, force: true });
+});
+
+await test("templates parse into a run and ordered tasks", () => {
+	const raw = [
+		"# Review squad",
+		"goal: Audit the storage layer.",
+		"agent: worker",
+		"",
+		"## Extract the storage interface",
+		"spec: Read src/store.ts and extract the interface.",
+		"",
+		"## Port the JSONL backend",
+		"deps: Extract the storage interface",
+		"agent: reviewer",
+		"",
+		"Extra prose about the port.",
+	].join("\n");
+	const template = parseTemplate(raw, "/tmp/review-squad.md");
+	assert.equal(template.name, "Review squad");
+	assert.equal(template.goal, "Audit the storage layer.");
+	assert.equal(template.agent, "worker");
+	assert.equal(template.tasks.length, 2);
+	assert.equal(template.tasks[0].title, "Extract the storage interface");
+	assert.equal(template.tasks[0].description, "Read src/store.ts and extract the interface.");
+	assert.equal(template.tasks[0].agent, undefined);
+	assert.deepEqual(template.tasks[0].deps, []);
+	assert.deepEqual(template.tasks[1].deps, ["Extract the storage interface"]);
+	assert.equal(template.tasks[1].agent, "reviewer");
+	assert.match(template.tasks[1].description ?? "", /Extra prose/);
+	// No H1: the file name is the template name.
+	assert.equal(parseTemplate("## Only task\n", "/tmp/quick.md").name, "quick");
+
+	// Discovery: project templates win over global ones; empty files are ignored.
+	const home = mkdtempSync(join(tmpdir(), "orchestra-templates-"));
+	const cwd = join(home, "project");
+	const agentDir = join(home, "agent");
+	const globalDir = templateDirs(cwd, agentDir)[0];
+	const projectDir = templateDirs(cwd, agentDir)[1];
+	writeFileSync(join(home, "keep"), "");
+	for (const dir of [globalDir, projectDir]) {
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "shared.md"), `# Shared\n\n## Global task\n`);
+	}
+	writeFileSync(join(projectDir, "shared.md"), `# Shared\n\n## Project task\n`);
+	writeFileSync(join(projectDir, "broken.md"), "no tasks here\n");
+	const names = listTemplates(cwd).map((entry) => entry.name);
+	assert.deepEqual(names, ["Shared"]);
+	assert.match(findTemplate(cwd, "shared")?.tasks[0]?.title ?? "", /Project task/, "project wins");
+	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
+	assert.equal(findTemplate(cwd, "missing"), undefined);
+	rmSync(home, { recursive: true, force: true });
 });
 
 await test("worker invocation resolves to a runnable command", () => {
