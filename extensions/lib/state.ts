@@ -114,7 +114,7 @@ export function runOf(state: OrchestraState): Run {
 
 export function createRun(
 	state: OrchestraState,
-	input: { name?: string; goal?: string; budgetUsd?: number },
+	input: { name?: string; goal?: string; budgetUsd?: number; template?: string },
 ): Run {
 	const now = nowIso();
 	const seq = ++state.seq;
@@ -123,6 +123,7 @@ export function createRun(
 		name: input.name?.trim() || `run-${seq}`,
 		goal: input.goal,
 		budgetUsd: input.budgetUsd,
+		template: input.template,
 		status: "active",
 		createdAt: now,
 		updatedAt: now,

@@ -29,6 +29,8 @@ export interface Run {
 	budgetUsd?: number;
 	/** Set when the run hit its budget or was stopped as a whole. */
 	budgetNote?: string;
+	/** Template the run was created from, for cost comparisons. */
+	template?: string;
 	createdAt: string;
 	updatedAt: string;
 }

@@ -35,6 +35,16 @@ export interface TimelinePoint {
 	cumTurns: number;
 }
 
+export interface MetricsDelta {
+	runId: string;
+	name: string;
+	createdAt: string;
+	cost: number;
+	turns: number;
+	toolCalls: number;
+	wallMs: number;
+}
+
 export interface RunMetrics {
 	runId: string;
 	name: string;
@@ -54,6 +64,8 @@ export interface RunMetrics {
 	};
 	dispatches: DispatchMetrics[];
 	timeline: TimelinePoint[];
+	/** The previous run with the same template (or name), when there is one. */
+	previous?: MetricsDelta;
 }
 
 const SPARK = "▁▂▃▄▅▆▇█";
@@ -91,7 +103,11 @@ function durationMs(startedAt: string, endedAt?: string): number | undefined {
 }
 
 /** All numbers a run produced, plus the order in which they arrived. */
-export function runMetrics(state: OrchestraState, runId: string): RunMetrics {
+export function runMetrics(
+	state: OrchestraState,
+	runId: string,
+	options: { withPrevious?: boolean } = {},
+): RunMetrics {
 	const run: Run | undefined = state.runs[runId];
 	const tasks = listTasks(state, runId);
 	const dispatches = listDispatches(state, runId);
@@ -151,6 +167,8 @@ export function runMetrics(state: OrchestraState, runId: string): RunMetrics {
 	const starts = rows.map((row) => Date.parse(row.startedAt)).filter((value) => !Number.isNaN(value));
 	const ends = rows.map((row) => Date.parse(row.endedAt ?? row.startedAt)).filter((value) => !Number.isNaN(value));
 
+	const previous = options.withPrevious === false ? undefined : previousRun(state, runId);
+
 	return {
 		runId,
 		name: run?.name ?? runId,
@@ -170,7 +188,46 @@ export function runMetrics(state: OrchestraState, runId: string): RunMetrics {
 		},
 		dispatches: rows,
 		timeline,
+		previous,
 	};
+}
+
+/** Same template when known, otherwise the same run name; older than `runId`. */
+function previousRun(state: OrchestraState, runId: string): MetricsDelta | undefined {
+	const run = state.runs[runId];
+	if (!run) return undefined;
+	const candidates = Object.values(state.runs)
+		.filter((other) => other.id !== runId && other.createdAt < run.createdAt)
+		.filter((other) => (run.template ? other.template === run.template : other.name === run.name))
+		.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+	const older = candidates[0];
+	if (!older) return undefined;
+	const other = runMetrics(state, older.id, { withPrevious: false });
+	return {
+		runId: older.id,
+		name: older.name,
+		createdAt: older.createdAt,
+		cost: other.totals.cost,
+		turns: other.totals.turns,
+		toolCalls: other.totals.toolCalls,
+		wallMs: other.totals.wallMs,
+	};
+}
+
+function signed(value: number, format: (input: number) => string): string {
+	if (value === 0) return "±0";
+	return `${value > 0 ? "+" : "−"}${format(Math.abs(value))}`;
+}
+
+/** One line comparing the run with its predecessor. */
+export function regressionLine(metrics: RunMetrics): string | undefined {
+	const previous = metrics.previous;
+	if (!previous) return undefined;
+	const cost = metrics.totals.cost - previous.cost;
+	const turns = metrics.totals.turns - previous.turns;
+	const tools = metrics.totals.toolCalls - previous.toolCalls;
+	const wall = metrics.totals.wallMs - previous.wallMs;
+	return `vs previous ${previous.name} (${new Date(previous.createdAt).toISOString().slice(0, 10)}): ${signed(cost, formatUsd)} cost · ${signed(turns, (input) => `${Math.round(input)}`)} turns · ${signed(tools, (input) => `${Math.round(input)}`)} tools · ${signed(wall, formatDuration)} wall`;
 }
 
 export function formatUsd(value: number): string {
@@ -198,6 +255,8 @@ export function metricsTable(metrics: RunMetrics): string {
 		`total: ${formatUsd(metrics.totals.cost)}${budget} · ${metrics.totals.turns} turns · ${metrics.totals.toolCalls} tools · ↑${metrics.totals.input} ↓${metrics.totals.output} tokens · wall ${formatDuration(metrics.totals.wallMs)}`,
 	);
 	if (metrics.totals.cost > 0) lines.push(`spend: ${sparkline(metrics.timeline.map((point) => point.cumCost))}`);
+	const regression = regressionLine(metrics);
+	if (regression) lines.push(regression);
 	if (metrics.dispatches.length === 0) {
 		lines.push("", "No workers yet.");
 		return lines.join("\n");

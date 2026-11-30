@@ -700,7 +700,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 
 	/** Create a run and its tasks from a parsed template, wiring deps by title. */
 	function applyTemplate(template: RunTemplate, name?: string, goal?: string): { run: ReturnType<typeof createRun>; created: Task[] } {
-		const run = createRun(runtime.state, { name: name ?? template.name, goal: goal ?? template.goal });
+		const run = createRun(runtime.state, {
+			name: name ?? template.name,
+			goal: goal ?? template.goal,
+			template: template.name,
+		});
 		const ids = new Map<string, string>();
 		const created: Task[] = [];
 		for (const item of template.tasks) {

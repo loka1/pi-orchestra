@@ -60,7 +60,7 @@ import {
 	resolveExtensions,
 	resolveModelChoice,
 } from "../extensions/lib/providers.ts";
-import { metricsJsonl, metricsTable, runMetrics, sparkline } from "../extensions/lib/metrics.ts";
+import { metricsJsonl, metricsTable, regressionLine, runMetrics, sparkline } from "../extensions/lib/metrics.ts";
 import { getPiInvocation } from "../extensions/lib/worker.ts";
 import { DEFAULT_CONFIG, loadConfig, resolveStateDir } from "../extensions/lib/config.ts";
 import { findTemplate, listTemplates, parseTemplate, templateDirs } from "../extensions/lib/templates.ts";
@@ -581,6 +581,36 @@ await test("templates parse into a run and ordered tasks", () => {
 	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
 	assert.equal(findTemplate(cwd, "missing"), undefined);
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("a run is compared with the previous run of the same template", () => {
+	const state = loadState(root);
+	const first = createRun(state, { name: "squad", template: "review-squad" });
+	first.createdAt = "2026-01-01T00:00:00.000Z";
+	const t1 = createTask(state, { runId: first.id, title: "one" });
+	const d1 = createDispatch(state, { runId: first.id, taskId: t1.id, agent: "worker", spec: "x", keepOpen: false });
+	d1.usage = { turns: 4, toolCalls: 6, input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cost: 0.1 };
+	d1.startedAt = "2026-01-01T00:00:00.000Z";
+	d1.endedAt = "2026-01-01T00:01:00.000Z";
+
+	const second = createRun(state, { name: "squad", template: "review-squad" });
+	second.createdAt = "2026-02-01T00:00:00.000Z";
+	const t2 = createTask(state, { runId: second.id, title: "one" });
+	const d2 = createDispatch(state, { runId: second.id, taskId: t2.id, agent: "worker", spec: "x", keepOpen: false });
+	d2.usage = { turns: 7, toolCalls: 9, input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cost: 0.25 };
+	d2.startedAt = "2026-02-01T00:00:00.000Z";
+	d2.endedAt = "2026-02-01T00:02:00.000Z";
+
+	const metrics = runMetrics(state, second.id);
+	assert.equal(metrics.previous?.runId, first.id, "same template, newer run compares to the older one");
+	assert.equal(metrics.previous?.cost, 0.1);
+	assert.match(regressionLine(metrics) ?? "", /vs previous squad .*\+\$0\.150 cost · \+3 turns · \+3 tools · \+1m00s wall/);
+
+	// Different template: no comparison.
+	const other = createRun(state, { name: "unrelated", template: "other" });
+	const noPrevious = runMetrics(state, other.id);
+	assert.equal(noPrevious.previous, undefined);
+	assert.equal(regressionLine(noPrevious), undefined);
 });
 
 await test("prune removes old archived runs and orphans only", () => {
