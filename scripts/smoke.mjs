@@ -9,12 +9,13 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
 	activeRun,
+	archiveRuns,
 	createDispatch,
 	createRun,
 	createTask,
@@ -26,7 +27,8 @@ import {
 	storePaths,
 } from "../extensions/lib/state.ts";
 import { pendingQuestions, postQuestion, readAnswer, waitForAnswer, writeAnswer } from "../extensions/lib/mail.ts";
-import { readTranscript, transcriptText } from "../extensions/lib/log.ts";
+import { readTranscript, renderLogLine, searchLogs, searchTranscript, transcriptText } from "../extensions/lib/log.ts";
+import { redact, redactRecord } from "../extensions/lib/redact.ts";
 import {
 	browseItems,
 	effectiveTask,
@@ -51,8 +53,10 @@ import {
 	resolveExtensions,
 	resolveModelChoice,
 } from "../extensions/lib/providers.ts";
+import { metricsJsonl, metricsTable, runMetrics, sparkline } from "../extensions/lib/metrics.ts";
 import { getPiInvocation } from "../extensions/lib/worker.ts";
 import { DEFAULT_CONFIG, loadConfig, resolveStateDir } from "../extensions/lib/config.ts";
+import { findTemplate, listTemplates, parseTemplate, templateDirs } from "../extensions/lib/templates.ts";
 
 const root = mkdtempSync(join(tmpdir(), "orchestra-smoke-"));
 const failures = [];
@@ -419,6 +423,303 @@ await test("model list output is parsed strictly", () => {
 	// The header row is not a model.
 	assert.ok(!rows.some((row) => row.provider === "provider"));
 	assert.deepEqual(parseModelList(""), []);
+});
+
+await test("credentials are redacted before they reach logs or reports", () => {
+	assert.match(redact("key sk-proj-abcdefghijklmnopqrstuvwx"), /sk-\*\*\*REDACTED\*\*\*$/);
+	assert.match(redact("npm_AAAAAAAAAAAAAAAAAAAA"), /npm_\*\*\*REDACTED\*\*\*/);
+	assert.equal(redact("token=ghp_0123456789abcdefghij"), "token=gh*_***REDACTED***");
+	assert.equal(redact("Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456"), "Authorization: Bearer ***REDACTED***");
+	assert.equal(redact('{"api_key": "abcd1234efgh5678"}'), '{"api_key": "***REDACTED***"}');
+	assert.equal(redact("nothing to see here"), "nothing to see here");
+	// Structured values are scrubbed, keys are kept.
+	const record = redactRecord({ message: { content: [{ type: "text", text: "ghp_0123456789abcdefghij" }] } });
+	assert.match(JSON.stringify(record), /REDACTED/);
+	assert.match(JSON.stringify(record), /"type":"text"/);
+	// Log rendering is a second line of defence for logs written before this existed.
+	const line = JSON.stringify({
+		type: "message_end",
+		message: { role: "assistant", content: [{ type: "text", text: "token=ghp_0123456789abcdefghij" }] },
+	});
+	assert.match(transcriptText([renderLogLine(line)]), /REDACTED/);
+});
+
+await test("archiving keeps recent runs live and moves the rest aside", () => {
+	const dir = mkdtempSync(join(tmpdir(), "orchestra-archive-"));
+	const paths = ensureStore(dir);
+	const state = loadState(dir);
+
+	const runs = ["old-1", "old-2", "new-1"].map((name, index) => {
+		const run = createRun(state, { name });
+		run.createdAt = `2026-01-0${index + 1}T00:00:00.000Z`;
+		state.activeRunId = run.id;
+		const task = createTask(state, { runId: run.id, title: `${name} task` });
+		const dispatch = createDispatch(state, {
+			runId: run.id,
+			taskId: task.id,
+			agent: "worker",
+			spec: "x",
+			keepOpen: false,
+		});
+		writeFileSync(join(paths.logsDir, `${dispatch.id}.jsonl`), "{}\n");
+		return run;
+	});
+
+	const result = archiveRuns(dir, state, { keep: 1 });
+	assert.equal(result.archived.length, 2, "two older runs archived");
+	assert.deepEqual(result.kept, [runs[2].id]);
+	assert.equal(state.activeRunId, runs[2].id, "active run untouched");
+	assert.equal(Object.keys(state.tasks).length, 1, "tasks of archived runs removed");
+	assert.equal(Object.keys(state.dispatches).length, 1);
+	// The log moved with the run and the manifest records the history.
+	const archivedDir = result.dirs[runs[0].id];
+	assert.ok(existsSync(join(archivedDir, "run.json")));
+	assert.ok(existsSync(join(archivedDir, "logs")));
+	const manifest = JSON.parse(readFileSync(join(archivedDir, "run.json"), "utf8"));
+	assert.equal(manifest.run.name, "old-1");
+	assert.equal(manifest.tasks.length, 1);
+	assert.equal(manifest.dispatches[0].agent, "worker");
+
+	// Archiving an explicit run ignores `keep`.
+	const explicit = archiveRuns(dir, state, { runIds: [runs[2].id] });
+	assert.deepEqual(explicit.archived, [runs[2].id]);
+	assert.equal(state.activeRunId, undefined, "no run left to be active");
+	assert.deepEqual(archiveRuns(dir, state, { keep: 5 }), { archived: [], dirs: {}, kept: [] });
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await test("transcripts are searchable, with line numbers and scope", () => {
+	const dir = mkdtempSync(join(tmpdir(), "orchestra-search-"));
+	const one = join(dir, "dispatch_a.jsonl");
+	writeFileSync(
+		one,
+		[
+			JSON.stringify({ type: "agent_start" }),
+			JSON.stringify({ type: "tool_execution_start", toolName: "bash", args: { command: "npm test" } }),
+			JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "42 passing" }] } }),
+		].join("\n"),
+	);
+	writeFileSync(
+		join(dir, "dispatch_b.jsonl"),
+		JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "nothing here" }] } }),
+	);
+
+	const hits = searchTranscript(one, "passing");
+	assert.equal(hits.length, 1);
+	assert.equal(hits[0].line, 3);
+	assert.equal(hits[0].dispatchId, "dispatch_a");
+	assert.equal(hits[0].kind, "text");
+
+	assert.equal(searchTranscript(one, "npm test").length, 1, "tool args are searchable");
+	assert.equal(searchTranscript(one, "nope").length, 0);
+	assert.equal(searchTranscript(one, "  ").length, 0, "empty query matches nothing");
+	// Multiple tokens are ANDed.
+	assert.equal(searchTranscript(one, "42 passing").length, 1);
+	assert.equal(searchTranscript(one, "42 nothing").length, 0);
+
+	const all = searchLogs(dir, "passing");
+	assert.deepEqual(all.map((hit) => hit.dispatchId), ["dispatch_a"]);
+	assert.equal(searchLogs(dir, "passing", { dispatches: ["dispatch_b"] }).length, 0);
+	assert.equal(searchLogs(dir, "nothing")[0].dispatchId, "dispatch_b");
+	assert.equal(searchLogs(dir, "passing", { limit: 0 }).length, 0);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await test("templates parse into a run and ordered tasks", () => {
+	const raw = [
+		"# Review squad",
+		"goal: Audit the storage layer.",
+		"agent: worker",
+		"",
+		"## Extract the storage interface",
+		"spec: Read src/store.ts and extract the interface.",
+		"",
+		"## Port the JSONL backend",
+		"deps: Extract the storage interface",
+		"agent: reviewer",
+		"",
+		"Extra prose about the port.",
+	].join("\n");
+	const template = parseTemplate(raw, "/tmp/review-squad.md");
+	assert.equal(template.name, "Review squad");
+	assert.equal(template.goal, "Audit the storage layer.");
+	assert.equal(template.agent, "worker");
+	assert.equal(template.tasks.length, 2);
+	assert.equal(template.tasks[0].title, "Extract the storage interface");
+	assert.equal(template.tasks[0].description, "Read src/store.ts and extract the interface.");
+	assert.equal(template.tasks[0].agent, undefined);
+	assert.deepEqual(template.tasks[0].deps, []);
+	assert.deepEqual(template.tasks[1].deps, ["Extract the storage interface"]);
+	assert.equal(template.tasks[1].agent, "reviewer");
+	assert.match(template.tasks[1].description ?? "", /Extra prose/);
+	// No H1: the file name is the template name.
+	assert.equal(parseTemplate("## Only task\n", "/tmp/quick.md").name, "quick");
+
+	// Discovery: project templates win over global ones; empty files are ignored.
+	const home = mkdtempSync(join(tmpdir(), "orchestra-templates-"));
+	const cwd = join(home, "project");
+	const agentDir = join(home, "agent");
+	const globalDir = templateDirs(cwd, agentDir)[0];
+	const projectDir = templateDirs(cwd, agentDir)[1];
+	writeFileSync(join(home, "keep"), "");
+	for (const dir of [globalDir, projectDir]) {
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "shared.md"), `# Shared\n\n## Global task\n`);
+	}
+	writeFileSync(join(projectDir, "shared.md"), `# Shared\n\n## Project task\n`);
+	writeFileSync(join(projectDir, "broken.md"), "no tasks here\n");
+	const names = listTemplates(cwd).map((entry) => entry.name);
+	assert.deepEqual(names, ["Shared"]);
+	assert.match(findTemplate(cwd, "shared")?.tasks[0]?.title ?? "", /Project task/, "project wins");
+	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
+	assert.equal(findTemplate(cwd, "missing"), undefined);
+	rmSync(home, { recursive: true, force: true });
+});
+
+await test("run metrics add up, plot a timeline and export as jsonl", () => {
+	const state = loadState(root);
+	const run = createRun(state, { name: "metrics", budgetUsd: 2 });
+	const task = createTask(state, { runId: run.id, title: "measured task" });
+	const dispatch = createDispatch(state, { runId: run.id, taskId: task.id, agent: "worker", spec: "x", keepOpen: false });
+	dispatch.usage = { turns: 5, toolCalls: 8, input: 1200, output: 400, cost: 0.25 };
+	dispatch.startedAt = "2026-03-01T10:00:00.000Z";
+	dispatch.endedAt = "2026-03-01T10:02:30.000Z";
+	dispatch.status = "settled";
+
+	const metrics = runMetrics(state, run.id);
+	assert.equal(metrics.totals.cost, 0.25);
+	assert.equal(metrics.totals.turns, 5);
+	assert.equal(metrics.totals.wallMs, 150_000);
+	assert.equal(metrics.budgetUsd, 2);
+	assert.equal(metrics.timeline.length, 2, "start and end");
+	assert.equal(metrics.timeline[0]?.kind, "start");
+	assert.equal(metrics.timeline[1]?.cumCost, 0.25);
+	assert.equal(metrics.timeline[1]?.cumTurns, 5);
+	assert.match(metricsTable(metrics), /total: \$0\.250 of \$2\.00 · 5 turns/);
+	assert.match(metricsTable(metrics), /2m30s/);
+
+	assert.equal(sparkline([0, 1, 2]), "▁▅█");
+	assert.equal(sparkline([]), "");
+
+	const parsed = metricsJsonl(metrics)
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+	assert.equal(parsed[0]?.type, "run");
+	assert.equal(parsed[0]?.cost, 0.25);
+	assert.equal(parsed.filter((row) => row.type === "worker").length, 1);
+	assert.equal(parsed.filter((row) => row.type === "point").length, 2);
+});
+
+await test("browse items can be sorted by cost or recency", () => {
+	const state = loadState(root);
+	const run = activeRun(state);
+	const cheap = createTask(state, { runId: run.id, title: "cheap task" });
+	const pricey = createTask(state, { runId: run.id, title: "pricey task" });
+	const older = createDispatch(state, { runId: run.id, taskId: cheap.id, agent: "worker", spec: "x", keepOpen: false });
+	const newer = createDispatch(state, { runId: run.id, taskId: pricey.id, agent: "worker", spec: "x", keepOpen: false });
+	older.startedAt = "2026-01-01T00:00:00.000Z";
+	newer.startedAt = "2026-02-01T00:00:00.000Z";
+	older.usage.cost = 0.01;
+	newer.usage.cost = 0.4;
+
+	const byCost = browseItems(state, run, "workers", "", "cost");
+	assert.equal(byCost[0]?.dispatchId, newer.id, "most expensive first");
+	const byTime = browseItems(state, run, "workers", "", "time");
+	const timeOrder = byTime.map((item) => item.dispatchId);
+	assert.ok(
+		timeOrder.indexOf(newer.id) < timeOrder.indexOf(older.id),
+		`newest of the two first: ${timeOrder.join(",")}`,
+	);
+	const byPriority = browseItems(state, run, "workers", "", "priority");
+	assert.ok(byPriority.length >= 2);
+	const priorities = byPriority.map((item) => item.priority);
+	assert.deepEqual(priorities, [...priorities].sort((a, b) => a - b), "priority order is ascending");
+});
+
+await test("stalled workers are visible and budget keys load", () => {
+	const state = loadState(root);
+	const run = createRun(state, { name: "budgeted", budgetUsd: 0.5 });
+	const task = createTask(state, { runId: run.id, title: "long quiet task" });
+	const dispatch = createDispatch(state, {
+		runId: run.id,
+		taskId: task.id,
+		agent: "worker",
+		spec: "x",
+		keepOpen: false,
+		budgetUsd: 0.25,
+		budgetMs: 60_000,
+	});
+	state.dispatches[dispatch.id].status = "running";
+	state.dispatches[dispatch.id].stalledAt = new Date(Date.now() - 120_000).toISOString();
+
+	const rows = widgetRows(state, run, { maxLines: 4, showSettled: true });
+	assert.ok(rows.some((line) => line.startsWith("⚠") && /stalled/.test(line)), `stall glyph: ${rows.join(" | ")}`);
+	assert.match(rows.at(-1), /stalled/);
+	assert.match(statusLine(state, run), /1 stalled/);
+	assert.equal(state.dispatches[dispatch.id].budgetUsd, 0.25);
+	assert.equal(run.budgetUsd, 0.5);
+
+	// Config defaults and overrides for the new knobs.
+	const dir = mkdtempSync(join(tmpdir(), "orchestra-budget-"));
+	mkdirSync(join(dir, ".pi"), { recursive: true });
+	writeFileSync(
+		join(dir, ".pi", "orchestra.json"),
+		JSON.stringify({ budgetUsdPerWorker: 1.5, budgetUsdPerRun: 8, budgetMsPerWorker: 300000, stallMs: 0, stallAction: "abort" }),
+	);
+	const home = mkdtempSync(join(tmpdir(), "orchestra-budget-home-"));
+	const previousHome = process.env.HOME;
+	process.env.HOME = home;
+	try {
+		const { config } = loadConfig(dir);
+		assert.equal(config.budgetUsdPerWorker, 1.5);
+		assert.equal(config.budgetUsdPerRun, 8);
+		assert.equal(config.budgetMsPerWorker, 300000);
+		assert.equal(config.stallMs, 0);
+		assert.equal(config.stallAction, "abort");
+		assert.equal(config.budgetGraceMs, DEFAULT_CONFIG.budgetGraceMs);
+	} finally {
+		process.env.HOME = previousHome;
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+await test("a dispatch records the session it can be resumed from", () => {
+	const state = loadState(root);
+	const run = activeRun(state);
+	const sessionId = "orchestra-session_test";
+	const first = createDispatch(state, {
+		runId: run.id,
+		agent: "worker",
+		spec: "remember PELICAN",
+		sessionId,
+		keepOpen: false,
+	});
+	assert.equal(first.sessionId, sessionId);
+	assert.equal(first.resumedFrom, undefined);
+
+	const resumed = createDispatch(state, {
+		runId: run.id,
+		agent: "worker",
+		spec: first.spec,
+		sessionId,
+		resumedFrom: first.id,
+		keepOpen: false,
+	});
+	assert.equal(resumed.sessionId, sessionId, "resume reuses the same pi session");
+	assert.equal(resumed.resumedFrom, first.id);
+	assert.notEqual(resumed.id, first.id, "resume is a new dispatch");
+
+	const repair = createDispatch(state, {
+		runId: run.id,
+		agent: "worker",
+		spec: first.spec,
+		retryOf: first.id,
+		keepOpen: false,
+	});
+	assert.equal(repair.retryOf, first.id);
+	assert.equal(repair.sessionId, undefined, "a retry starts clean");
 });
 
 await test("worker invocation resolves to a runnable command", () => {

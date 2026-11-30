@@ -28,9 +28,10 @@ import { fileURLToPath } from "node:url";
 
 import { type AgentScope, discoverAgents, findAgent } from "./lib/agents.ts";
 import { type OrchestraConfig, DEFAULT_CONFIG, loadConfig, resolveStateDir } from "./lib/config.ts";
-import { type Dispatch, type Gate, type OrchestraState, type Task, activeRun, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, nowIso, refreshTaskReadiness, runOf, saveState, storePaths } from "./lib/state.ts";
+import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, activeRun, archiveRuns, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, newId, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
-import { readTranscript, transcriptText } from "./lib/log.ts";
+import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
+import { metricsJsonl, metricsTable, runMetrics } from "./lib/metrics.ts";
 import {
 	browseItems,
 	dispatchGlyph,
@@ -63,6 +64,8 @@ import {
 	resolveExtensions,
 	resolveModelChoice,
 } from "./lib/providers.ts";
+import { redact } from "./lib/redact.ts";
+import { type RunTemplate, findTemplate, listTemplates } from "./lib/templates.ts";
 import { type PiInvocation, WorkerProcess, getPiInvocation } from "./lib/worker.ts";
 
 const COORDINATOR_ACTIONS = [
@@ -74,6 +77,7 @@ const COORDINATOR_ACTIONS = [
 	"task_list",
 	"task_update",
 	"worker_start",
+	"worker_resume",
 	"worker_list",
 	"worker_show",
 	"worker_read",
@@ -83,6 +87,10 @@ const COORDINATOR_ACTIONS = [
 	"wait",
 	"answer",
 	"gate_list",
+	"archive",
+	"search",
+	"metrics",
+	"export",
 	"reset",
 ] as const;
 
@@ -188,6 +196,10 @@ interface Runtime {
 	pollTimer?: NodeJS.Timeout;
 	uiTimer?: NodeJS.Timeout;
 	uiDirty: boolean;
+	/** Per-dispatch budget timers (wrap-up + hard stop). */
+	budgetTimers: Map<string, NodeJS.Timeout[]>;
+	stallTimer?: NodeJS.Timeout;
+	stalled: Set<string>;
 	lastWidget?: string;
 	watchId?: string;
 	widgetMounted?: boolean;
@@ -215,6 +227,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		state: { version: 1, seq: 0, runs: {}, tasks: {}, dispatches: {}, gates: {} },
 		workers: new Map(),
 		finalized: new Set(),
+		budgetTimers: new Map(),
+		stalled: new Set(),
 		uiDirty: true,
 		agentScope: "both",
 	};
@@ -285,18 +299,21 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		runtime.pollTimer = setInterval(() => void pollMail(), 1000);
 		runtime.pollTimer.unref?.();
 		runtime.uiTimer = setInterval(() => {
-			if (!runtime.uiDirty && !runtime.watchId) return;
+			if (!runtime.uiDirty && !runtime.watchId && !runtime.browseRepaint) return;
 			runtime.uiDirty = false;
 			refreshUI(lastCtx);
 		}, 500);
 		runtime.uiTimer.unref?.();
+		startStallWatch();
 	}
 
 	function stopTimers(): void {
 		if (runtime.pollTimer) clearInterval(runtime.pollTimer);
 		if (runtime.uiTimer) clearInterval(runtime.uiTimer);
+		if (runtime.stallTimer) clearInterval(runtime.stallTimer);
 		runtime.pollTimer = undefined;
 		runtime.uiTimer = undefined;
+		runtime.stallTimer = undefined;
 	}
 
 	let lastCtx: ExtensionContext | undefined;
@@ -498,9 +515,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		tools?: string[];
 		systemPromptPath?: string;
 		extensions?: string[];
+		sessionId?: string;
 	}): string[] {
 		const args = ["--mode", "rpc"];
 		if (runtime.config.sessionMode === "no-session") args.push("--no-session");
+		else if (input.sessionId) args.push("--session-id", input.sessionId);
 		if (runtime.config.workerIsolation) {
 			// Load this extension only: no MCP servers, no other extensions, no interactive gates.
 			args.push("--no-extensions", "-e", selfExtensionPath());
@@ -531,6 +550,182 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		}
 	}
 
+	function clearBudgetTimers(dispatchId: string): void {
+		const timers = runtime.budgetTimers.get(dispatchId);
+		if (!timers) return;
+		for (const timer of timers) clearTimeout(timer);
+		runtime.budgetTimers.delete(dispatchId);
+	}
+
+	/** End a dispatch from the coordinator side and record why it happened. */
+	async function stopDispatch(
+		dispatch: Dispatch,
+		reason: NonNullable<Dispatch["stopReason"]>,
+		note: string,
+	): Promise<void> {
+		if (dispatch.stopReason) return;
+		dispatch.stopReason = reason;
+		dispatch.stopNote = note;
+		dispatch.error = note;
+		dispatch.endedAt = nowIso();
+		runtime.stalled.delete(dispatch.id);
+		const worker = runtime.workers.get(dispatch.id);
+		if (worker && !worker.exited) {
+			await worker.abort().catch(() => undefined);
+			await worker.stop().catch(() => undefined);
+		}
+		persist();
+		if (lastCtx) notify(lastCtx, note, "warning");
+	}
+
+	/** Stop a worker from the browser or the command: kill it, free the task, persist. */
+	async function stopDispatchNow(dispatch: Dispatch, note = "Stopped from the browser."): Promise<void> {
+		const worker = runtime.workers.get(dispatch.id);
+		if (worker) {
+			await worker.abort().catch(() => undefined);
+			await worker.stop().catch(() => undefined);
+			runtime.workers.delete(dispatch.id);
+		}
+		clearBudgetTimers(dispatch.id);
+		runtime.stalled.delete(dispatch.id);
+		dispatch.stopReason ??= "user";
+		dispatch.stopNote ??= note;
+		dispatch.status = "stopped";
+		dispatch.endedAt = nowIso();
+		const task = dispatch.taskId ? runtime.state.tasks[dispatch.taskId] : undefined;
+		if (task && task.dispatchId === dispatch.id) {
+			task.status = "pending";
+			task.dispatchId = undefined;
+			task.updatedAt = nowIso();
+		}
+		refreshTaskReadiness(runtime.state);
+		persist();
+	}
+
+	/** Cost ceiling for one worker, checked on every event it emits. */
+	function checkWorkerBudget(dispatch: Dispatch): void {
+		const budget = dispatch.budgetUsd;
+		if (!budget || budget <= 0 || dispatch.stopReason) return;
+		if (dispatch.usage.cost <= budget) return;
+		void stopDispatch(
+			dispatch,
+			"budget",
+			`Cost budget exceeded for ${dispatch.id}: $${dispatch.usage.cost.toFixed(4)} > $${budget.toFixed(2)}.`,
+		);
+	}
+
+	/**
+	 * Wall-clock budget: unlike `timeoutMs` (a hard stop) this first asks the worker
+	 * to wrap up, then stops it after a grace period.
+	 */
+	function startBudgetTimer(dispatch: Dispatch): void {
+		const budgetMs = dispatch.budgetMs ?? runtime.config.budgetMsPerWorker;
+		if (!budgetMs || budgetMs <= 0) return;
+		clearBudgetTimers(dispatch.id);
+		const grace = Math.max(0, runtime.config.budgetGraceMs);
+		const wrap = setTimeout(() => {
+			const current = runtime.state.dispatches[dispatch.id];
+			const worker = runtime.workers.get(dispatch.id);
+			if (!current || !worker || worker.settled || current.stopReason) return;
+			current.stopNote = `Time budget reached (${Math.round(budgetMs / 1000)}s): asked to wrap up.`;
+			runtime.uiDirty = true;
+			void worker
+				.steer("Time budget reached. Stop starting new work, finish what you are doing, and reply with a short report now.")
+				.catch(() => undefined);
+			const hard = setTimeout(() => {
+				const latest = runtime.state.dispatches[dispatch.id];
+				if (latest && !isTerminalStatus(latest.status)) {
+					void stopDispatch(
+						latest,
+						"budget",
+						`Time budget exceeded for ${dispatch.id}: still running after ${Math.round((budgetMs + grace) / 1000)}s.`,
+					);
+				}
+			}, grace);
+			hard.unref?.();
+			runtime.budgetTimers.set(dispatch.id, [...(runtime.budgetTimers.get(dispatch.id) ?? []), hard]);
+		}, budgetMs);
+		wrap.unref?.();
+		runtime.budgetTimers.set(dispatch.id, [wrap]);
+	}
+
+	/** Once a run's cost ceiling is reached, stop its workers and refuse new ones. */
+	function checkRunBudget(run: Run): boolean {
+		const budget = run.budgetUsd ?? runtime.config.budgetUsdPerRun;
+		if (!budget || budget <= 0) return false;
+		const usage = totalUsage(runtime.state, run.id);
+		if (usage.cost <= budget) return false;
+		const note = `Run budget exhausted: $${usage.cost.toFixed(4)} > $${budget.toFixed(2)}.`;
+		if (run.budgetNote === note) return true;
+		run.budgetNote = note;
+		run.updatedAt = nowIso();
+		for (const dispatch of liveDispatches(runtime.state, run.id)) {
+			void stopDispatch(dispatch, "budget", note);
+		}
+		persist();
+		return true;
+	}
+
+	/** Flag (or stop) workers that have produced no events for `stallMs`. */
+	function startStallWatch(): void {
+		if (runtime.stallTimer) return;
+		runtime.stallTimer = setInterval(() => {
+			const stallMs = runtime.config.stallMs;
+			if (!stallMs || stallMs <= 0) return;
+			for (const dispatch of liveDispatches(runtime.state)) {
+				if (dispatch.status === "question" || dispatch.stalledAt) continue;
+				const last = Date.parse(dispatch.lastEventAt ?? dispatch.startedAt);
+				if (Number.isNaN(last)) continue;
+				const silent = Date.now() - last;
+				if (silent < stallMs) continue;
+
+				dispatch.stalledAt = nowIso();
+				runtime.stalled.add(dispatch.id);
+				runtime.uiDirty = true;
+				const message = `Worker ${dispatch.id} (${dispatch.agent}) has produced no events for ${Math.round(silent / 60000)}m${
+					dispatch.lastToolCall ? ` (last tool: ${dispatch.lastToolCall})` : ""
+				}.`;
+				if (runtime.config.stallAction === "abort") {
+					void stopDispatch(dispatch, "stall", `${message} Stopped by the stall watchdog.`);
+				} else {
+					persist();
+					if (lastCtx) notify(lastCtx, message, "warning");
+				}
+			}
+		}, 15_000);
+		runtime.stallTimer.unref?.();
+	}
+
+	/** Create a run and its tasks from a parsed template, wiring deps by title. */
+	function applyTemplate(template: RunTemplate, name?: string, goal?: string): { run: ReturnType<typeof createRun>; created: Task[] } {
+		const run = createRun(runtime.state, { name: name ?? template.name, goal: goal ?? template.goal });
+		const ids = new Map<string, string>();
+		const created: Task[] = [];
+		for (const item of template.tasks) {
+			const deps: string[] = [];
+			for (const depTitle of item.deps) {
+				const id = ids.get(depTitle) ?? ids.get(depTitle.toLowerCase());
+				if (!id) {
+					throw new Error(
+						`Template task "${item.title}" depends on "${depTitle}", which must be defined earlier in the template.`,
+					);
+				}
+				deps.push(id);
+			}
+			const task = createTask(runtime.state, {
+				runId: run.id,
+				title: item.title,
+				description: item.description,
+				agent: item.agent ?? template.agent,
+				deps,
+			});
+			ids.set(item.title, task.id);
+			ids.set(item.title.toLowerCase(), task.id);
+			created.push(task);
+		}
+		return { run, created };
+	}
+
 	async function startWorker(input: {
 		ctx: ExtensionContext;
 		spec: string;
@@ -540,6 +735,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		provider?: string;
 		thinking?: string;
 		tools?: string[];
+		budgetUsd?: number;
+		budgetMs?: number;
+		resumeFrom?: Dispatch;
+		retryOf?: Dispatch;
+		message?: string;
 	}): Promise<{ dispatch: Dispatch; worker: WorkerProcess }> {
 		const cwd = runtime.cwd;
 		const live = liveDispatches(runtime.state, activeRun(runtime.state)?.id);
@@ -550,12 +750,15 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		}
 
 		const run = runOf(runtime.state);
+		if (checkRunBudget(run)) {
+			throw new Error(`${run.budgetNote} Archive the run, raise budgetUsdPerRun, or start a new run.`);
+		}
 		let task: Task | undefined;
 		if (input.taskId) {
 			task = runtime.state.tasks[input.taskId];
 			if (!task) throw new Error(`Unknown task ${input.taskId}.`);
 			if (task.status === "running") throw new Error(`Task ${task.title} is already running (${task.dispatchId}).`);
-			if (task.status === "done") throw new Error(`Task ${task.title} is already done.`);
+			if (task.status === "done" && !input.resumeFrom) throw new Error(`Task ${task.title} is already done.`);
 			if (task.status === "blocked") throw new Error(`Task ${task.title} is blocked by a failed dependency.`);
 		}
 
@@ -565,10 +768,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			throw new Error(`Unknown agent "${agentName}". Available agents: ${agentNames(cwd)}.`);
 		}
 
+		const previous = input.resumeFrom ?? input.retryOf;
 		const override = runtime.config.agents[agent.name] ?? {};
 		const inherited = currentModel(input.ctx);
 		const requested: ModelRef | undefined = resolveModelChoice({
-			requested: { model: input.model, provider: input.provider },
+			requested: { model: input.model ?? previous?.model, provider: input.provider ?? previous?.provider },
 			agent: {
 				model: override.model ?? agent.model,
 				provider: override.provider ?? agent.provider,
@@ -577,8 +781,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			known: knownModels(input.ctx),
 			inherit: runtime.config.inheritModel,
 		});
-		const thinking = input.thinking ?? override.thinking ?? agent.thinking;
-		const tools = input.tools ?? override.tools ?? agent.tools;
+		const thinking = input.thinking ?? previous?.thinking ?? override.thinking ?? agent.thinking;
+		const tools = input.tools ?? previous?.tools ?? override.tools ?? agent.tools;
 
 		// Make the provider available inside the isolated worker, then prove the worker
 		// really sees the model; otherwise use the coordinator's model instead of letting
@@ -596,8 +800,18 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		const modelNote = picked.note;
 		const extensions = extensionsFor(model);
 
-		const spec = input.spec.trim();
+		const spec = input.spec.trim() || input.resumeFrom?.spec.trim() || input.retryOf?.spec.trim() || "";
 		if (!spec) throw new Error("A worker needs a non-empty spec.");
+
+		// Only a stored session can be reopened; a no-session worker has nothing to resume.
+		if (input.resumeFrom && !input.resumeFrom.sessionId) {
+			throw new Error(
+				`Dispatch ${input.resumeFrom.id} has no stored session (sessionMode was "no-session"). Start a new worker, or set sessionMode: "session" so workers can be resumed.`,
+			);
+		}
+		const sessionId =
+			input.resumeFrom?.sessionId ??
+			(runtime.config.sessionMode === "session" ? `orchestra-${newId("session")}` : undefined);
 
 		const dispatch = createDispatch(runtime.state, {
 			runId: run.id,
@@ -609,8 +823,19 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			modelNote,
 			thinking,
 			tools,
+			budgetUsd: input.budgetUsd ?? (runtime.config.budgetUsdPerWorker || undefined),
+			budgetMs: input.budgetMs ?? (runtime.config.budgetMsPerWorker || undefined),
+			sessionId,
+			resumedFrom: input.resumeFrom?.id,
+			retryOf: input.retryOf?.id,
 			keepOpen: runtime.config.keepOpen,
 		});
+
+		if (input.resumeFrom && task) {
+			task.status = "running";
+			task.dispatchId = dispatch.id;
+			task.updatedAt = nowIso();
+		}
 
 		let systemPromptPath: string | undefined;
 		if (agent.systemPrompt.trim()) {
@@ -628,6 +853,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				tools,
 				systemPromptPath,
 				extensions,
+				sessionId,
 			}),
 			runtime.config.workerCommand,
 		);
@@ -652,7 +878,19 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					current.lastToolCall = event.toolName;
 				}
 				current.usage = { ...worker.usage };
+				current.lastEventAt = nowIso();
+				if (current.stalledAt) {
+					current.stalledAt = undefined;
+					runtime.stalled.delete(current.id);
+					if (runtime.config.notifyOnSettle) {
+						void pi.sendMessage({
+							content: `Worker ${current.id} (${current.agent}) is producing events again after a stall.`,
+							triggerTurn: false,
+						}).catch(() => undefined);
+					}
+				}
 				runtime.uiDirty = true;
+				checkWorkerBudget(current);
 			},
 			onSettled: () => void finalize(dispatch.id),
 			onExit: () => void finalize(dispatch.id),
@@ -664,6 +902,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		});
 
 		runtime.workers.set(dispatch.id, worker);
+		startBudgetTimer(dispatch);
 		try {
 			worker.start();
 		} catch (error) {
@@ -679,7 +918,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		if (worker.pid === undefined) dispatch.pid = undefined;
 		persist();
 
-		const prompt = workerPreamble(dispatch, run.name, cwd, spec);
+		const prompt = input.resumeFrom
+			? resumePreamble(dispatch, run.name, cwd, input.resumeFrom, input.message)
+			: input.retryOf
+				? retryPreamble(dispatch, run.name, cwd, input.retryOf, spec, input.message)
+				: workerPreamble(dispatch, run.name, cwd, spec);
 		try {
 			await worker.prompt(prompt);
 		} catch (error) {
@@ -709,6 +952,62 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		].join("\n");
 	}
 
+	/** Prompt for a resumed session: the context is already there, only the delta matters. */
+	function resumePreamble(
+		dispatch: Dispatch,
+		runName: string,
+		cwd: string,
+		previous: Dispatch,
+		message?: string,
+	): string {
+		return [
+			`You are worker ${dispatch.id} (agent "${dispatch.agent}"), resuming dispatch ${previous.id} in run "${runName}".`,
+			`Your earlier session ended as ${previous.status}${previous.error ? `: ${previous.error}` : ""}. Your context is intact; do not redo finished work.`,
+			`Working directory: ${cwd}`,
+			"",
+			"## Continue with",
+			(message ?? "Continue where you stopped, finish the task, and report what changed.").trim(),
+			"",
+			"## Rules",
+			"- Work autonomously; you own this task until you report back.",
+			"- If you need a decision that belongs to the orchestrator, call `orchestra_ask` with one focused question.",
+			"- Finish with a short report: what you changed, evidence, and anything unfinished.",
+		].join("\n");
+	}
+
+	/** Prompt for a repair attempt: the old failure is part of the brief. */
+	function retryPreamble(
+		dispatch: Dispatch,
+		runName: string,
+		cwd: string,
+		previous: Dispatch,
+		spec: string,
+		message?: string,
+	): string {
+		const report = (previous.summary ?? "").trim();
+		return [
+			`You are worker ${dispatch.id} (agent "${dispatch.agent}") in run "${runName}". This is a repair attempt for dispatch ${previous.id}, which ended as ${previous.status}.`,
+			`Working directory: ${cwd}`,
+			"",
+			"## Previous attempt",
+			previous.error ? `error: ${previous.error}` : "error: (none recorded)",
+			previous.lastToolCall ? `last tool: ${previous.lastToolCall}` : "",
+			report ? `report:\n${report.length > 2000 ? `${report.slice(0, 2000)}\n…[truncated]` : report}` : "",
+			"",
+			"## Task",
+			spec,
+			message ? `\n## Note from the orchestrator\n${message}` : "",
+			"",
+			"## Rules",
+			"- Do not repeat work the previous attempt already finished; verify the tree first (git status, diff).",
+			"- Work autonomously; you own this task until you report back.",
+			"- If you need a decision that belongs to the orchestrator, call `orchestra_ask` with one focused question.",
+			"- Finish with a short report: what you changed, evidence, and what is still blocking.",
+		]
+			.filter((line) => line !== undefined)
+			.join("\n");
+	}
+
 	async function finalize(dispatchId: string): Promise<void> {
 		if (runtime.finalized.has(dispatchId)) return;
 		const dispatch = runtime.state.dispatches[dispatchId];
@@ -719,16 +1018,23 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		if (runtime.finalized.has(dispatchId)) return;
 		runtime.finalized.add(dispatchId);
 
+		clearBudgetTimers(dispatchId);
+		runtime.stalled.delete(dispatchId);
 		const text = await worker.lastText();
 		dispatch.usage = { ...worker.usage };
-		dispatch.summary = text || undefined;
+		dispatch.summary = text ? redact(text) : undefined;
 		dispatch.endedAt = nowIso();
 		dispatch.settledAt = worker.settled ? nowIso() : undefined;
 		dispatch.exitCode = worker.exitCode;
 		dispatch.signal = worker.exitSignal;
 		dispatch.aborted = worker.aborted;
 
-		if (dispatch.status === "timeout") {
+		if (dispatch.stopReason === "budget" || dispatch.stopReason === "stall") {
+			dispatch.status = "failed";
+			dispatch.error ??= dispatch.stopNote;
+		} else if (dispatch.stopReason === "user") {
+			dispatch.status = "stopped";
+		} else if (dispatch.status === "timeout") {
 			// keep timeout
 		} else if (worker.settled) {
 			dispatch.status = worker.aborted ? "stopped" : "settled";
@@ -736,7 +1042,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			dispatch.status = "stopped";
 		} else {
 			dispatch.status = "failed";
-			dispatch.error ??= worker.getStderr().trim().split("\n").slice(-3).join("\n") || "Worker exited before settling.";
+			dispatch.error ??=
+				redact(worker.getStderr().trim().split("\n").slice(-3).join("\n")) || "Worker exited before settling.";
 		}
 
 		if (dispatch.taskId) {
@@ -809,6 +1116,25 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			deps: Type.Optional(Type.Array(Type.String())),
 			timeoutMs: Type.Optional(Type.Number()),
 			tailLines: Type.Optional(Type.Number()),
+			keep: Type.Optional(Type.Number({ description: "archive: how many of the newest runs to keep (default 5)." })),
+			format: Type.Optional(
+				StringEnum(["jsonl", "json"] as const, { description: "export: file format (default jsonl)." }),
+			),
+			budgetUsd: Type.Optional(
+				Type.Number({ description: "Cost ceiling in USD for this worker (worker_start) or run (run_create)." }),
+			),
+			budgetMs: Type.Optional(
+				Type.Number({ description: "Wall-clock budget in ms for this worker: wrap up, then stop after a grace period." }),
+			),
+			template: Type.Optional(
+				Type.String({ description: "run_create: build the run and its tasks from .pi/orchestra/templates/<name>.md." }),
+			),
+			message: Type.Optional(
+				Type.String({ description: "Message for a resumed or retried worker; on resume it defaults to 'continue where you stopped'." }),
+			),
+			retryOf: Type.Optional(
+				Type.String({ description: "worker_start: repair this dispatch — reuse its spec/agent/tools and prepend the failure." }),
+			),
 			filter: Type.Optional(
 				Type.String({ description: "Only rows matching this text (title, id, agent or status). Used by status/task_list/worker_list." }),
 			),
@@ -842,9 +1168,36 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				}
 
 				case "run_create": {
-					const run = createRun(runtime.state, { name: params.name, goal: params.goal });
+					if (params.template) {
+						const template = findTemplate(ctx.cwd, params.template);
+						if (!template) {
+							const available = listTemplates(ctx.cwd).map((entry) => entry.name);
+							throw new Error(
+								`Unknown template "${params.template}". Available: ${available.length > 0 ? available.join(", ") : "none (add .pi/orchestra/templates/<name>.md)"}.`,
+							);
+						}
+						const { run, created } = applyTemplate(template, params.name, params.goal);
+						persist();
+						const lines = [
+							`Created run ${run.id} "${run.name}" from template "${template.name}" (${created.length} task(s)).`,
+							...created.map(
+								(task) => `  ${shortId(task.id)} ${task.status.padEnd(7)} ${task.title}${task.agent ? ` [${task.agent}]` : ""}`,
+							),
+							"",
+							"Start the ready ones with action=worker_start taskId=<id>.",
+						];
+						return textResult(lines.join("\n"), { runId: run.id, tasks: created.map((task) => task.id) });
+					}
+					const run = createRun(runtime.state, {
+						name: params.name,
+						goal: params.goal,
+						budgetUsd: params.budgetUsd ?? (runtime.config.budgetUsdPerRun || undefined),
+					});
 					persist();
-					return textResult(`Created run ${run.id} "${run.name}".`, { runId: run.id });
+					return textResult(
+						`Created run ${run.id} "${run.name}"${run.budgetUsd ? ` (budget $${run.budgetUsd})` : ""}.`,
+						{ runId: run.id },
+					);
 				}
 
 				case "run_list": {
@@ -915,8 +1268,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				}
 
 				case "worker_start": {
-					if (!params.spec && !params.taskId) {
-						throw new Error("worker_start requires `spec` (a self-contained task) or `taskId`.");
+					if (!params.spec && !params.taskId && !params.retryOf) {
+						throw new Error("worker_start requires `spec` (a self-contained task), `taskId` or `retryOf`.");
 					}
 					const task = params.taskId ? runtime.state.tasks[params.taskId] : undefined;
 					const spec =
@@ -932,6 +1285,10 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						provider: params.provider,
 						thinking: params.thinking,
 						tools: params.tools,
+						budgetUsd: params.budgetUsd,
+						budgetMs: params.budgetMs,
+						retryOf: params.retryOf ? requireDispatch(params.retryOf) : undefined,
+						message: params.message,
 					});
 					return textResult(
 						`${dispatchGlyph(dispatch)} Started ${dispatch.agent} worker ${dispatch.id} (pid ${dispatch.pid ?? "?"}) model=${formatModel(dispatch)}.${dispatch.modelNote ? `\nNote: ${dispatch.modelNote}` : ""} End your turn or use orchestra_wait; you will be woken when it settles.`,
@@ -949,6 +1306,34 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					);
 				}
 
+				case "worker_resume": {
+					const previous = requireDispatch(params.dispatch);
+					const live = runtime.workers.get(previous.id);
+					if (live && !live.settled && !live.exited) {
+						throw new Error(
+							`${previous.id} is still running. Use orchestra_send to steer it, or worker_stop first.`,
+						);
+					}
+					const { dispatch } = await startWorker({
+						ctx,
+						spec: previous.spec,
+						agentName: previous.agent,
+						taskId: previous.taskId,
+						model: previous.model,
+						provider: previous.provider,
+						thinking: previous.thinking,
+						tools: previous.tools,
+						budgetUsd: previous.budgetUsd,
+						budgetMs: previous.budgetMs,
+						resumeFrom: previous,
+						message: params.message,
+					});
+					return textResult(
+						`${dispatchGlyph(dispatch)} Resumed ${previous.id} as ${dispatch.id} (session ${dispatch.sessionId ?? "?"}) model=${formatModel(dispatch)}. Use orchestra_wait; you will be woken when it settles.`,
+						{ dispatchId: dispatch.id, resumedFrom: previous.id },
+					);
+				}
+
 				case "worker_show": {
 					const dispatch = requireDispatch(params.dispatch);
 					const task = dispatch.taskId ? runtime.state.tasks[dispatch.taskId] : undefined;
@@ -960,7 +1345,10 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						`pid: ${dispatch.pid ?? "?"} · started ${dispatch.startedAt}${dispatch.endedAt ? ` · ended ${dispatch.endedAt}` : ""}`,
 						`usage: ${dispatch.usage.turns} turns · ${dispatch.usage.toolCalls} tools · ↑${formatTokens(
 							dispatch.usage.input,
-						)} ↓${formatTokens(dispatch.usage.output)} · ${formatCost(dispatch.usage.cost)}`,
+						)} ↓${formatTokens(dispatch.usage.output)} · ${formatCost(dispatch.usage.cost)}${
+							dispatch.budgetUsd ? ` · budget $${dispatch.budgetUsd}` : ""
+						}${dispatch.budgetMs ? ` · ${Math.round(dispatch.budgetMs / 1000)}s` : ""}`,
+						`activity: last event ${dispatch.lastEventAt ?? "?"}${dispatch.stalledAt ? ` · ⚠ stalled since ${dispatch.stalledAt}` : ""}`,
 						dispatch.error ? `error: ${dispatch.error}` : "",
 						"",
 						"## Spec",
@@ -988,6 +1376,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					const dispatch = requireDispatch(params.dispatch);
 					const worker = runtime.workers.get(dispatch.id);
 					dispatch.status = "stopped";
+					dispatch.stopReason ??= "user";
+					dispatch.stopNote ??= "Stopped by the coordinator.";
 					dispatch.endedAt = nowIso();
 					if (worker) {
 						await worker.abort().catch(() => undefined);
@@ -1040,6 +1430,96 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					const gates = Object.values(runtime.state.gates).filter((gate) => gate.status === "pending");
 					if (gates.length === 0) return textResult("No pending questions.");
 					return textResult(gates.map(questionReport).join("\n\n"));
+				}
+
+				case "search": {
+					const query = (params.filter ?? "").trim();
+					if (!query) throw new Error("search requires `filter` (the text to look for in worker transcripts).");
+					const scoped = params.runId ? [params.runId] : activeRun(runtime.state) ? [activeRun(runtime.state)?.id as string] : [];
+					const dispatchIds =
+						params.runId || scoped.length
+							? Object.values(runtime.state.dispatches)
+									.filter((dispatch) => scoped.length === 0 || scoped.includes(dispatch.runId))
+									.map((dispatch) => dispatch.id)
+							: undefined;
+					const hits = searchLogs(storePaths(runtime.root).logsDir, query, {
+						limit: params.limit ?? 30,
+						dispatches: dispatchIds,
+					});
+					if (hits.length === 0) {
+						return textResult(`No transcript matches for "${query}".`);
+					}
+					const byDispatch = new Map<string, typeof hits>();
+					for (const hit of hits) {
+						const list = byDispatch.get(hit.dispatchId) ?? [];
+						list.push(hit);
+						byDispatch.set(hit.dispatchId, list);
+					}
+					const lines = [`${hits.length} match(es) for "${query}" in ${byDispatch.size} worker(s):`];
+					for (const [dispatchId, list] of byDispatch) {
+						const dispatch = runtime.state.dispatches[dispatchId];
+						const task = dispatch?.taskId ? runtime.state.tasks[dispatch.taskId] : undefined;
+						lines.push(
+							"",
+							`${dispatchGlyph(dispatch ?? { status: "lost" })} ${dispatchId} — ${dispatch?.status ?? "unknown"} · ${
+								task?.title ?? dispatch?.agent ?? "worker"
+							}`,
+						);
+						for (const hit of list) lines.push(`  ${hit.line}: ${hit.kind === "tool" ? "→ " : ""}${hit.text}`);
+					}
+					lines.push("", `Narrow it with filter="two words" or action=worker_read dispatch=<id>.`);
+					return textResult(lines.join("\n"), { query, hits: hits.length });
+				}
+
+				case "metrics": {
+					const run = params.runId
+						? runtime.state.runs[params.runId]
+						: (activeRun(runtime.state) ?? undefined);
+					if (!run) throw new Error("No run to measure. Pass runId or create a run first.");
+					const metrics = runMetrics(runtime.state, run.id);
+					return textResult(metricsTable(metrics), {
+						runId: run.id,
+						cost: metrics.totals.cost,
+						turns: metrics.totals.turns,
+					});
+				}
+
+				case "export": {
+					const run = params.runId
+						? runtime.state.runs[params.runId]
+						: (activeRun(runtime.state) ?? undefined);
+					if (!run) throw new Error("No run to export. Pass runId or create a run first.");
+					const metrics = runMetrics(runtime.state, run.id);
+					const format = (params.format ?? "jsonl").toLowerCase();
+					const paths = storePaths(runtime.root);
+					mkdirSync(paths.exportsDir, { recursive: true });
+					const file = join(paths.exportsDir, `${run.id}.${format === "json" ? "json" : "jsonl"}`);
+					writeFileSync(
+						file,
+						format === "json" ? `${JSON.stringify(metrics, null, 2)}\n` : metricsJsonl(metrics),
+						"utf8",
+					);
+					return textResult(
+						`Exported ${metrics.dispatches.length} workers and ${metrics.timeline.length} timeline points to ${file}.`,
+						{ path: file, format, runId: run.id },
+					);
+				}
+
+				case "archive": {
+					const result = archiveRuns(runtime.root, runtime.state, {
+						keep: params.keep ?? 5,
+						runIds: params.runId ? [params.runId] : undefined,
+					});
+					persist();
+					if (result.archived.length === 0) {
+						return textResult(
+							`Nothing to archive: ${result.kept.length} run(s) live. Use keep=<n> to archive all but the newest n.`,
+						);
+					}
+					const lines = [`Archived ${result.archived.length} run(s):`];
+					for (const id of result.archived) lines.push(`  ${id} → ${result.dirs[id]}`);
+					lines.push(`${result.kept.length} run(s) left live.`);
+					return textResult(lines.join("\n"), { archived: result.archived });
 				}
 
 				case "reset": {
@@ -1100,13 +1580,29 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		promptSnippet: "Message a worker agent (steer or follow-up)",
 		promptGuidelines: ["Use orchestra_send to correct a running worker or to hand a settled worker follow-up work."],
 		parameters: Type.Object({
-			dispatch: Type.String({ description: "Dispatch id." }),
+			dispatch: Type.String({ description: "Dispatch id, or \"*\" to message every live worker." }),
 			message: Type.String({ description: "What to tell the worker." }),
 			mode: Type.Optional(StringEnum(["steer", "followUp"] as const)),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			lastCtx = ctx;
 			ready(ctx.cwd);
+			if (params.dispatch.trim() === "*") {
+				const targets = liveDispatches(runtime.state, activeRun(runtime.state)?.id);
+				if (targets.length === 0) return textResult("No live workers to broadcast to.");
+				const lines: string[] = [];
+				for (const target of targets) {
+					try {
+						await sendToWorker(target, params.message, ctx, params.mode);
+						lines.push(`✓ ${shortId(target.id)} ${target.agent}`);
+					} catch (error) {
+						lines.push(`✗ ${shortId(target.id)} ${target.agent}: ${error instanceof Error ? error.message : String(error)}`);
+					}
+				}
+				return textResult(`Broadcast to ${targets.length} worker(s):\n${lines.join("\n")}`, {
+					dispatches: targets.map((target) => target.id),
+				});
+			}
 			const dispatch = requireDispatch(params.dispatch);
 			return sendToWorker(dispatch, params.message, ctx, params.mode);
 		},
@@ -1255,7 +1751,10 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		return tasksTable(runtime.state, undefined, { filter, limit: 40 });
 	}
 
-	function detailLines(item: { id: string; kind: string; title: string; status: string; taskId?: string; dispatchId?: string; meta: string }): string[] {
+	function detailLines(
+		item: { id: string; kind: string; title: string; status: string; taskId?: string; dispatchId?: string; meta: string },
+		transcriptLimit = 60,
+	): string[] {
 		const lines: string[] = [];
 		if (item.kind === "task") {
 			const task = runtime.state.tasks[item.id];
@@ -1282,20 +1781,33 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			);
 			if (dispatch.error) lines.push(`error: ${dispatch.error}`);
 			if (dispatch.summary) lines.push("", "## Report", dispatch.summary);
-			const entries = readTranscript(logPath(dispatch.id), 60);
-			lines.push("", "## Transcript", transcriptText(entries) || "(no events yet)");
+			const entries = readTranscript(logPath(dispatch.id), transcriptLimit);
+			lines.push(
+				"",
+				`## Transcript${transcriptLimit > 200 ? " (full log)" : ""}`,
+				transcriptText(entries) || "(no events yet)",
+			);
 		} else if (item.kind === "run") {
 			const run = runtime.state.runs[item.id];
-			if (run) lines.push(...runSummary(runtime.state, run).split("\n"));
+			if (run) {
+				lines.push(...runSummary(runtime.state, run).split("\n"));
+				const metrics = runMetrics(runtime.state, run.id);
+				if (metrics.dispatches.length > 0) lines.push("", "## Cost & turns", metricsTable(metrics));
+			}
 		} else if (item.kind === "worker") {
 			lines.push(`status: ${item.status}`, item.meta);
 		}
 		return lines;
 	}
 
-	async function showDetail(ctx: ExtensionContext, item: Parameters<typeof detailLines>[0]): Promise<void> {
+	async function showDetail(
+		ctx: ExtensionContext,
+		item: Parameters<typeof detailLines>[0],
+		options: { transcriptLimit?: number } = {},
+	): Promise<void> {
+		const transcriptLimit = options.transcriptLimit ?? 60;
 		if (ctx.mode !== "tui") {
-			notify(ctx, detailLines(item).join("\n"));
+			notify(ctx, detailLines(item, transcriptLimit).join("\n"));
 			return;
 		}
 		await ctx.ui.custom<void>((tui, theme, keybindings, done) =>
@@ -1306,7 +1818,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				() => done(undefined),
 				{
 					title: detailTitle(item as never),
-					lines: () => detailLines(item),
+					lines: () => detailLines(item, transcriptLimit),
+					// The full-log pager opens at the tail and follows; a normal detail starts at the top.
+					follow: transcriptLimit > 200,
 					onMount: (repaint) => {
 						runtime.browseRepaint = repaint;
 					},
@@ -1339,7 +1853,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					keybindings as never,
 					done,
 					{
-						items: (scope, filter) => browseItems(runtime.state, activeRun(runtime.state), scope, filter),
+						items: (scope, filter, sort) =>
+							browseItems(runtime.state, activeRun(runtime.state), scope, filter, sort),
 						title: () => {
 							const run = activeRun(runtime.state);
 							return run ? `orchestra — ${run.name} (${shortId(run.id)})` : "orchestra — no run";
@@ -1357,6 +1872,65 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			if (result.kind === "open") {
 				session.selectedId = result.item.id;
 				await showDetail(ctx, result.item);
+				continue;
+			}
+			if (result.kind === "log") {
+				session.selectedId = result.item.id;
+				await showDetail(ctx, result.item, { transcriptLimit: 5000 });
+				continue;
+			}
+
+			if (result.kind === "copy") {
+				const ids = result.items.map((entry) => entry.dispatchId ?? entry.id);
+				ctx.ui.setEditorText(ids.join(" "));
+				notify(ctx, `Put ${ids.length} id(s) in the editor: ${ids.map(shortId).join(", ")}`, "info");
+				continue;
+			}
+			if (result.kind === "retry") {
+				const lines: string[] = [];
+				for (const entry of result.items) {
+					const previous = dispatchFor(entry);
+					if (!previous) {
+						lines.push(`✗ ${entry.title}: no worker to retry`);
+						continue;
+					}
+					try {
+						const { dispatch } = await startWorker({
+							ctx,
+							spec: previous.spec,
+							agentName: previous.agent,
+							taskId: previous.taskId,
+							model: previous.model,
+							provider: previous.provider,
+							thinking: previous.thinking,
+							tools: previous.tools,
+							budgetUsd: previous.budgetUsd,
+							budgetMs: previous.budgetMs,
+							retryOf: previous,
+						});
+						lines.push(`✓ ${shortId(previous.id)} → ${shortId(dispatch.id)}`);
+					} catch (error) {
+						lines.push(`✗ ${shortId(previous.id)}: ${error instanceof Error ? error.message : String(error)}`);
+					}
+				}
+				notify(ctx, `Retry:\n${lines.join("\n")}`);
+				continue;
+			}
+			if (result.kind === "stopMany") {
+				const targets = result.items
+					.map((entry) => dispatchFor(entry))
+					.filter((entry): entry is Dispatch => Boolean(entry));
+				if (targets.length === 0) {
+					notify(ctx, "Nothing running in the selection.", "warning");
+					continue;
+				}
+				const ok = await ctx.ui.confirm(
+					"Stop workers",
+					`Stop ${targets.length} worker(s): ${targets.map((entry) => shortId(entry.id)).join(", ")}?`,
+				);
+				if (!ok) continue;
+				for (const target of targets) await stopDispatchNow(target);
+				notify(ctx, `Stopped ${targets.length} worker(s).`, "info");
 				continue;
 			}
 
@@ -1393,20 +1967,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			if (result.kind === "stop") {
 				const ok = await ctx.ui.confirm("Stop worker", `Stop ${shortId(dispatch.id)} (${dispatch.agent})?`);
 				if (!ok) continue;
-				const worker = runtime.workers.get(dispatch.id);
-				if (worker) {
-					await worker.abort().catch(() => undefined);
-					await worker.stop().catch(() => undefined);
-					runtime.workers.delete(dispatch.id);
-				}
-				dispatch.status = "stopped";
-				dispatch.endedAt = nowIso();
-				if (dispatch.taskId) {
-					const task = runtime.state.tasks[dispatch.taskId];
-					if (task && task.dispatchId === dispatch.id) task.dispatchId = undefined;
-				}
-				refreshTaskReadiness(runtime.state);
-				persist();
+				await stopDispatchNow(dispatch);
 				notify(ctx, `Stopped ${shortId(dispatch.id)}.`, "info");
 				continue;
 			}
@@ -1508,6 +2069,181 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					notify(ctx, `Stopped ${dispatch.id}.`, "info");
 					return;
 				}
+				case "retry": {
+					const [id, ...words] = arg.trim().split(/\s+/);
+					if (!id) {
+						notify(ctx, "Usage: /orchestra retry <dispatch id> [note]", "error");
+						return;
+					}
+					const previous = requireDispatch(id);
+					try {
+						const { dispatch } = await startWorker({
+							ctx,
+							spec: previous.spec,
+							agentName: previous.agent,
+							taskId: previous.taskId,
+							model: previous.model,
+							provider: previous.provider,
+							thinking: previous.thinking,
+							tools: previous.tools,
+							budgetUsd: previous.budgetUsd,
+							budgetMs: previous.budgetMs,
+							retryOf: previous,
+							message: words.join(" ") || undefined,
+						});
+						notify(ctx, `Retrying ${previous.id} as ${dispatch.id}.`, "info");
+					} catch (error) {
+						notify(ctx, error instanceof Error ? error.message : String(error), "error");
+					}
+					return;
+				}
+				case "resume": {
+					const [id, ...words] = arg.trim().split(/\s+/);
+					if (!id) {
+						notify(ctx, "Usage: /orchestra resume <dispatch id> [message]", "error");
+						return;
+					}
+					const previous = requireDispatch(id);
+					try {
+						const { dispatch } = await startWorker({
+							ctx,
+							spec: previous.spec,
+							agentName: previous.agent,
+							taskId: previous.taskId,
+							model: previous.model,
+							provider: previous.provider,
+							thinking: previous.thinking,
+							tools: previous.tools,
+							budgetUsd: previous.budgetUsd,
+							budgetMs: previous.budgetMs,
+							resumeFrom: previous,
+							message: words.join(" ") || undefined,
+						});
+						notify(ctx, `Resumed ${previous.id} as ${dispatch.id} (${formatModel(dispatch)}).`, "info");
+					} catch (error) {
+						notify(ctx, error instanceof Error ? error.message : String(error), "error");
+					}
+					return;
+				}
+				case "templates": {
+					const templates = listTemplates(ctx.cwd);
+					notify(
+						ctx,
+						templates.length === 0
+							? "No templates. Add .pi/orchestra/templates/<name>.md (or ~/.pi/agent/orchestra/templates/)."
+							: templates.map((template) => `${template.name} — ${template.tasks.length} task(s) · ${template.path}`).join("\n"),
+					);
+					return;
+				}
+				case "template": {
+					const name = arg.trim();
+					if (!name) {
+						const templates = listTemplates(ctx.cwd);
+						notify(
+							ctx,
+							templates.length === 0
+								? "No templates. Add .pi/orchestra/templates/<name>.md."
+								: `Usage: /orchestra template <name>\n${templates.map((template) => `  ${template.name} (${template.tasks.length} tasks)`).join("\n")}`,
+						);
+						return;
+					}
+					const template = findTemplate(ctx.cwd, name);
+					if (!template) {
+						notify(ctx, `Unknown template "${name}". /orchestra templates to list them.`, "error");
+						return;
+					}
+					const { run, created } = applyTemplate(template);
+					persist();
+					notify(
+						ctx,
+						`Created run "${run.name}" with ${created.length} task(s): ${created.map((task) => task.title).join(" · ")}`,
+					);
+					refreshUI(ctx);
+					return;
+				}
+				case "export": {
+					const run = activeRun(runtime.state);
+					if (!run) {
+						notify(ctx, "No active run to export.", "warning");
+						return;
+					}
+					const metrics = runMetrics(runtime.state, run.id);
+					const format = (rest[0] ?? "jsonl").toLowerCase() === "json" ? "json" : "jsonl";
+					const paths = storePaths(runtime.root);
+					mkdirSync(paths.exportsDir, { recursive: true });
+					const file = join(paths.exportsDir, `${run.id}.${format}`);
+					writeFileSync(
+						file,
+						format === "json" ? `${JSON.stringify(metrics, null, 2)}\n` : metricsJsonl(metrics),
+						"utf8",
+					);
+					notify(ctx, `Exported ${run.name} to ${file}`);
+					return;
+				}
+				case "metrics": {
+					const run = activeRun(runtime.state);
+					if (!run) {
+						notify(ctx, "No active run to measure.", "warning");
+						return;
+					}
+					notify(ctx, metricsTable(runMetrics(runtime.state, run.id)));
+					return;
+				}
+				case "broadcast": {
+					const message = arg.trim();
+					if (!message) {
+						notify(ctx, "Usage: /orchestra broadcast <message>", "error");
+						return;
+					}
+					const targets = liveDispatches(runtime.state, activeRun(runtime.state)?.id);
+					if (targets.length === 0) {
+						notify(ctx, "No live workers to broadcast to.", "warning");
+						return;
+					}
+					const lines: string[] = [];
+					for (const target of targets) {
+						try {
+							await sendToWorker(target, message, ctx);
+							lines.push(`✓ ${shortId(target.id)} ${target.agent}`);
+						} catch (error) {
+							lines.push(`✗ ${shortId(target.id)}: ${error instanceof Error ? error.message : String(error)}`);
+						}
+					}
+					notify(ctx, `Broadcast to ${targets.length} worker(s):\n${lines.join("\n")}`);
+					return;
+				}
+				case "grep": {
+					const query = arg.trim();
+					if (!query) {
+						notify(ctx, "Usage: /orchestra grep <text>", "error");
+						return;
+					}
+					const hits = searchLogs(storePaths(runtime.root).logsDir, query, { limit: 30 });
+					notify(
+						ctx,
+						hits.length === 0
+							? `No transcript matches for "${query}".`
+							: hits
+									.map(
+										(hit) =>
+											`${shortId(hit.dispatchId)}:${hit.line} ${hit.kind === "tool" ? "→ " : ""}${hit.text}`,
+									)
+									.join("\n"),
+					);
+					return;
+				}
+				case "archive": {
+					const keep = Number(arg.trim() || 5);
+					const result = archiveRuns(runtime.root, runtime.state, { keep: Number.isFinite(keep) ? keep : 5 });
+					persist();
+					notify(
+						ctx,
+						result.archived.length
+							? `Archived ${result.archived.length} run(s) to ${storePaths(runtime.root).archiveDir}. ${result.kept.length} live.`
+							: `Nothing to archive (${result.kept.length} run(s) live).`,
+					);
+					return;
+				}
 				case "questions": {
 					const gates = Object.values(runtime.state.gates).filter((gate) => gate.status === "pending");
 					notify(ctx, gates.length > 0 ? gates.map(questionReport).join("\n\n") : "No pending questions.");
@@ -1529,7 +2265,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				default:
 					notify(
 						ctx,
-						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|questions|config]",
+						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|resume <id> [msg]|retry <id> [note]|broadcast <msg>|metrics|export [json]|questions|config]",
 						"error",
 					);
 			}

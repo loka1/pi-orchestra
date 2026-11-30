@@ -23,6 +23,12 @@ file is ignored as a whole, so a typo never stops pi from starting.
   "widgetShowSettled": false,
   "providerExtensions": [],
   "sessionMode": "no-session",
+  "budgetUsdPerWorker": 0,
+  "budgetUsdPerRun": 0,
+  "budgetMsPerWorker": 0,
+  "budgetGraceMs": 60000,
+  "stallMs": 600000,
+  "stallAction": "notify",
   "agents": {
     "reviewer": { "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": ["read", "grep", "ls"] }
   }
@@ -38,7 +44,13 @@ file is ignored as a whole, so a typo never stops pi from starting.
 | `keepOpen` | `true` | Keep a settled worker alive so `orchestra_send` can hand it follow-up work. `false` reaps it on settle. |
 | `notifyOnSettle` | `true` | Wake the coordinator when a worker settles or asks a question. |
 | `workerIsolation` | `true` | Start workers with `--no-extensions -e <this extension>`: no MCP, no other extensions, no interactive gates, no recursive dispatch. |
-| `sessionMode` | `"no-session"` | `"session"` keeps worker sessions in pi's session store so `pi --resume` can reopen one. |
+| `sessionMode` | `"no-session"` | `"session"` keeps worker sessions in pi's session store so `worker_resume` can reopen one. |
+| `budgetUsdPerWorker` | `0` | Cost ceiling per worker in USD (0 = off). Checked on every event; `worker_start budgetUsd=` overrides. |
+| `budgetUsdPerRun` | `0` | Cost ceiling per run (0 = off). Crossing it stops live workers and refuses new ones; `run_create budgetUsd=` overrides. |
+| `budgetMsPerWorker` | `0` | Wall-clock budget per worker: it is told to wrap up, then stopped after `budgetGraceMs`. |
+| `budgetGraceMs` | `60000` | Time between the wrap-up request and the hard stop. |
+| `stallMs` | `600000` | No-event interval that marks a worker `stalled` (0 = off). Distinct from `timeoutMs`. |
+| `stallAction` | `"notify"` | `"abort"` stops a stalled worker instead of only reporting it. |
 | `workerCommand` | *(auto)* | Explicit pi executable for workers. Auto-detection uses the running runtime, then `pi`. |
 | `widgetMaxLines` | `8` | Rows in the always-on widget before `+N more · /orchestra browse` (the hint row is extra). |
 | `widgetShowSettled` | `false` | Show settled/done rows in the widget instead of collapsing them into a counter. |
@@ -53,6 +65,8 @@ file is ignored as a whole, so a typo never stops pi from starting.
 ├── .gitignore          # "*" — created automatically
 ├── state.json          # runs, tasks, dispatches, gates
 ├── logs/<dispatch>.jsonl
+├── exports/<run>.jsonl    # action=export
+├── archive/<run>/         # action=archive
 ├── mail/<dispatch>/q_*.json, q_*.answer.json
 └── prompts/<dispatch>.md  # the agent system prompt passed with --append-system-prompt
 ```

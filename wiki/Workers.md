@@ -85,9 +85,25 @@ returns as soon as a gate appears, so a blocked worker never deadlocks a wait.
 - Settled worker with `keepOpen: true`: the message starts a follow-up turn in the
   same context; the task reopens and the worker reports again.
 
+## Resume and repair
+
+| Need | Call | Behaviour |
+| --- | --- | --- |
+| Continue the same worker | `orchestra_send` | Only while it is alive (`keepOpen: true`). Same process, same context. |
+| Reopen an ended one | `worker_resume dispatch=<id>` | New dispatch on the **same pi session** (`sessionMode: "session"` required), linked with `resumedFrom`; the prompt is just the continuation. |
+| Start clean after a failure | `worker_start retryOf=<id>` | New dispatch, fresh context, but the spec/agent/tools/model are reused and the prompt leads with the previous status, error, last tool and report. |
+
+A resume of a task that was already `done` puts the task back to `running`, so
+readiness and the widget stay honest.
+
 ## Limits
 
 - `maxConcurrency` running workers (default 4).
-- `timeoutMs` per worker (default 15 minutes).
+- `timeoutMs` per worker (default 15 minutes) — a hard kill.
+- `budgetMsPerWorker` — a soft deadline: the worker is asked to wrap up, then
+  stopped after `budgetGraceMs`.
+- `budgetUsdPerWorker` / `budgetUsdPerRun` — cost ceilings checked on every event.
+- `stallMs` — a worker with no events for this long is flagged `stalled`
+  (`⚠ stalled 12m`), and stopped instead when `stallAction: "abort"`.
 - Output kept for the coordinator: the dispatch report is capped at 4000
   characters; the full log stays on disk.

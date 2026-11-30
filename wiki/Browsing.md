@@ -13,7 +13,7 @@ tasks · workers · runs    / search
   ✗ failed         T1 — Lite tag manager matches the handoff
   ◌ ready          W5 — Compare page
   ✓ 9 settled · 3 timed out — /orchestra browse
-↑↓ move · enter open · tab scope · m message · x stop · f follow · o use run · q quit
+↑↓ move · ⏎ open · space mark · x stop · r retry · c copy · d log · m msg · s/t sort · f follow · tab scope · q quit
 ```
 
 ## Keys
@@ -23,19 +23,24 @@ tasks · workers · runs    / search
 | `↑` `↓` / `j` `k` | move the cursor |
 | `PgUp` `PgDn` | page |
 | `home` `end` | first / last row |
-| `/` or `s` | search: typing filters live |
+| `/` | search: typing filters live |
+| `space` | mark the row (▣); bulk actions then apply to every mark |
+| `s` / `t` | sort by cost / by time (default: urgency) |
 | `esc` | in search: clear it; otherwise close |
 | `tab` | cycle scope: tasks → workers → runs |
 | `enter` | open the detail view |
+| `d` | full transcript of the worker, opening at the tail |
 | `m` | message the worker (editor prefilled empty) |
-| `x` | stop the worker (asks for confirmation) |
+| `x` | stop the worker, or every marked one (one confirmation) |
+| `r` | retry a worker, or every marked one (`retryOf`, failure prepended) |
+| `c` | put the marked (or current) ids in the prompt editor |
 | `f` | follow the worker's transcript in the widget |
 | `o` | make the highlighted run active |
 | `q` | close |
 
 ## Ordering
 
-Rows sort by urgency, not creation time:
+Rows sort by urgency by default (`s` and `t` switch to spend and recency):
 
 1. `?` question — blocked, waiting on you
 2. `●` running / `◌` starting
@@ -52,9 +57,22 @@ out.
 ## Detail view
 
 `enter` shows metadata (status, agent, model, pid, usage, timestamps), the
-worker's report, and the tail of its transcript. `↑` `↓` `PgUp` `PgDn`
+worker's report, and the tail of its transcript; a run's detail adds the
+**Cost & turns** table with its spend sparkline. `↑` `↓` `PgUp` `PgDn`
 `home` `end` scroll; `esc`, `q` or `h` go back to the list with the search and
 cursor preserved.
+
+`d` opens the full transcript (up to 5000 entries) and starts at the end. It
+follows the file live while it stays open: `f` toggles following, and scrolling
+pins the view where you left it.
+
+## Bulk actions
+
+`space` marks rows. With marks present, `x` stops them after a single
+confirmation, `r` starts a repair dispatch for each, and `c` writes their ids
+into the prompt editor (e.g. `dispatch_ab12cd34ef dispatch_99ff00aa11`) so they
+can be pasted into `orchestra_send` or a shell command. Saving a search, a sort
+and a mark set is per open browser, not persisted.
 
 ## Scope
 

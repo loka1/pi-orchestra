@@ -30,6 +30,11 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
 - Watch the run with `/orchestra browse` (tasks/workers/runs, search, detail, message/stop/follow) and keep the widget small with `widgetMaxLines`. For your own view use `task_list`/`worker_list` with `filter`, `limit` and `offset` instead of dumping every row.
 - A worker owns its task while it runs. Do not edit the same files it is editing.
 - `worker_stop` is for abandoned work. A stopped task returns to `pending` and can be dispatched again.
+- Prefer `worker_resume` over a new dispatch when a worker ended with context worth keeping (`sessionMode: "session"`), and `worker_start retryOf=<id>` when it failed — the retry prompt carries the failure evidence, so say what to do differently, not what the task was.
+- Budget your run rather than discovering the bill: `run_create budgetUsd=…`, `worker_start budgetUsd=/budgetMs=` for the expensive ones. A `⏱` timeout is a kill; `budgetMs` is a wrap-up request first.
+- One decision for many workers: `orchestra_send dispatch="*"` instead of repeating the message.
+- When a worker ends silently for minutes, `worker_show` shows its last event; `⚠ stalled` in the widget means it produced nothing, which usually means a blocking command — steer it or stop it.
+- Use `action=search filter=…` to find what a worker actually did instead of re-reading whole transcripts; `action=metrics` / `action=export` when the user asks what a run cost.
 - Do not mark a reported failure as done. `task_update status=failed` and report the blocker.
 - If a worker asks something only the user can answer, ask the user first; answer the worker only once you know.
 
@@ -48,12 +53,20 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
   "widgetMaxLines": 8,
   "widgetShowSettled": false,
   "providerExtensions": [],
+  "sessionMode": "session",
+  "budgetUsdPerWorker": 2,
+  "budgetUsdPerRun": 10,
+  "budgetMsPerWorker": 1200000,
+  "stallMs": 600000,
+  "stallAction": "notify",
   "agents": { "reviewer": { "provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": "read,grep,ls,bash" } }
 }
 ```
 
 Agents are markdown files with frontmatter in `~/.pi/agent/agents/` and `.pi/agents/` (same format as pi's subagent example). A worker inherits your model when the agent names none and `inheritModel` is true.
 
-State, logs and prompts live in `.pi/orchestra/` (git-ignored by the extension itself).
+State, logs and prompts live in `.pi/orchestra/` (git-ignored by the extension itself); exports land in `exports/`, archived runs in `archive/`.
+
+Run templates (`/orchestra templates`) can create a whole run from a markdown plan instead of eight `task_create` calls.
 
 Status comes from the dispatch whenever one exists: a settled worker means the task is `done`, a timed-out worker keeps `⏱` with its age. Trust the dispatch, not a stale task row.

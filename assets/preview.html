@@ -58,6 +58,8 @@
   .ok { color: var(--green); }
   .dim { color: var(--dim); }
   .yellow { color: var(--yellow); }
+  .warn { color: var(--yellow); }
+  .red { color: var(--red); }
   .accent { color: var(--accent); }
   .bold { font-weight: 700; }
   .box { border-left: 2px solid #2b3648; padding-left: 12px; margin: 6px 0; }
@@ -142,7 +144,7 @@
       <div class="line"><span class="red">⏱</span> <span class="red">timeout 15m</span>  Extract storage interface</div>
       <div class="line"><span class="red">✗</span> <span class="red">failed     </span>  Add migration tests</div>
       <div class="line"><span class="dim">◌</span> <span class="dim">ready      </span>  Compare page</div>
-      <div class="line dim">… +2 more · ✓ 3 settled · ⏱ 1 timed out — /orchestra browse</div>
+      <div class="line dim">… +2 more · ✓ 3 settled · ⏱ 1 timed out · ⚠ 1 stalled — /orchestra browse</div>
       <div class="line dim">18 turns · 39 tools · ↑312k ↓17.8k · $0.71</div>
     </div>
 
@@ -167,14 +169,15 @@
     <div class="browse">
       <div class="row"><div class="line bold">orchestra — session-store (run_5e0c11ab77)</div></div>
       <div class="crumb"><div><b>tasks</b> · workers · runs</div><div>/ search</div></div>
-      <div class="row sel"><div class="prefix">→</div><div class="state yellow">? question 12s</div><div class="line">Ask whether the legacy header byte is versioned</div></div>
-      <div class="row"><div class="prefix"> </div><div class="state accent">● running 3m</div><div class="line">Port the JSONL backend <span class="dim">· 9c4e7a10bd · worker · 4 turns · $0.07</span></div></div>
+      <div class="row"><div class="prefix"> </div><div class="state yellow">? question 12s</div><div class="line">Ask whether the legacy header byte is versioned</div></div>
+      <div class="row sel"><div class="prefix">→</div><div class="state accent">● running 3m</div><div class="line">Port the JSONL backend <span class="dim">· 9c4e7a10bd · worker · 4 turns · $0.07</span></div></div>
+      <div class="row"><div class="prefix">▣</div><div class="state warn">⚠ stalled 12m</div><div class="line">Compare page <span class="dim">· 7fa10c22de · worker · waiting on npm test</span></div></div>
       <div class="row"><div class="prefix"> </div><div class="state red">⏱ timeout 15m</div><div class="line">Extract storage interface <span class="dim">· ab12cd34ef · worker · 11 turns</span></div></div>
       <div class="row"><div class="prefix"> </div><div class="state red">✗ failed</div><div class="line">Add migration tests <span class="dim">· 2bd90e14c3 · worker · 3 turns</span></div></div>
-      <div class="row"><div class="prefix"> </div><div class="state dim">◌ ready</div><div class="line">Compare page</div></div>
+      <div class="row"><div class="prefix"> </div><div class="state dim">◌ ready</div><div class="line">Budget the review pass</div></div>
       <div class="row"><div class="prefix"> </div><div class="state dim">· pending</div><div class="line">Ship the changelog <span class="dim">· after 2bd90e14c3</span></div></div>
       <div class="row"><div class="prefix"> </div><div class="state ok">✓ done</div><div class="line">Docs for the storage interface</div></div>
-      <div class="keys">↑↓ move · enter open · tab scope · m message · x stop · f follow · o use run · q quit</div>
+      <div class="keys">↑↓ · ⏎ · space mark(1) · x stop · r retry · c copy · d log · m msg · s/t sort · tab · q quit</div>
     </div>
   </div>
   </div>

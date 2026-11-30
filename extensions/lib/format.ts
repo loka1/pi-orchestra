@@ -86,6 +86,7 @@ const GLYPHS: Record<string, string> = {
 	lost: "☠",
 	blocked: "⊘",
 	active: "●",
+	stalled: "⚠",
 	abandoned: "◼",
 };
 
@@ -121,6 +122,8 @@ export function statusLabel(status: string, since?: string): string {
 			return since ? `${status} ${age(since)}` : status;
 		case "timeout":
 			return since ? `timeout ${age(since)}` : "timeout";
+		case "stalled":
+			return since ? `stalled ${age(since)}` : "stalled";
 		default:
 			return status;
 	}
@@ -149,12 +152,14 @@ export function statusLine(state: OrchestraState, run?: Run): string {
 	const questions = dispatches.filter((d) => d.status === "question").length;
 	const timeout = dispatches.filter((d) => d.status === "timeout").length;
 	const failed = dispatches.filter((d) => d.status === "failed").length;
+	const stalled = dispatches.filter((d) => d.stalledAt && (d.status === "running" || d.status === "starting")).length;
 	const ready = tasks.filter((t) => effectiveTask(state, t).status === "ready").length;
 	const done = tasks.filter((t) => effectiveTask(state, t).status === "done").length;
 
 	const parts = [`orchestra: ${live} running`];
 	if (questions) parts.push(`${questions} question${questions === 1 ? "" : "s"}`);
 	if (ready) parts.push(`${ready} ready`);
+	if (stalled) parts.push(`${stalled} stalled`);
 	if (timeout) parts.push(`${timeout} timeout`);
 	if (failed) parts.push(`${failed} failed`);
 	if (done) parts.push(`${done} done`);
@@ -197,20 +202,23 @@ export function widgetRows(state: OrchestraState, run?: Run, options: WidgetOpti
 	const rows: Row[] = [];
 	let settledCount = 0;
 	let timedOut = 0;
+	let stalled = 0;
 
 	for (const task of tasks) {
 		const { status, dispatch } = effectiveTask(state, task);
+		if (dispatch?.stalledAt && (status === "running" || status === "starting")) stalled += 1;
 		if (status === "done" || status === "settled") {
 			settledCount += 1;
 			if (!showSettled) continue;
 		}
 		if (status === "timeout") timedOut += 1;
 		const since = dispatch?.startedAt ?? task.createdAt;
-		const label = statusLabel(status, since);
+		const revealStall = Boolean(dispatch?.stalledAt) && (status === "running" || status === "starting");
+		const label = statusLabel(revealStall ? "stalled" : status, dispatch?.stalledAt ?? since);
 		rows.push({
-			priority: statusPriority(status),
+			priority: revealStall ? 1.5 : statusPriority(status),
 			created: task.createdAt,
-			text: `${statusGlyph(status)} ${fit(label, 12).padEnd(12)} ${fit(task.title, titleWidth)}`,
+			text: `${statusGlyph(revealStall ? "stalled" : status)} ${fit(label, 12).padEnd(12)} ${fit(task.title, titleWidth)}`,
 		});
 	}
 
@@ -244,6 +252,7 @@ export function widgetRows(state: OrchestraState, run?: Run, options: WidgetOpti
 	if (hidden > 0) notes.push(`+${hidden} more`);
 	if (settledCount > 0 && !showSettled) notes.push(`✓ ${settledCount} settled`);
 	if (timedOut > 0) notes.push(`⏱ ${timedOut} timed out`);
+	if (stalled > 0) notes.push(`⚠ ${stalled} stalled`);
 	if (notes.length > 0) out.push(`… ${notes.join(" · ")} — /orchestra browse`);
 
 	const usage = totalUsage(state, run?.id);
@@ -282,6 +291,8 @@ export interface BrowseItem {
 	dispatchId?: string;
 	priority: number;
 	created: string;
+	/** Spend so far, used by the cost sort. */
+	cost?: number;
 }
 
 /** AND over whitespace-separated tokens, case-insensitive substring match. */
@@ -292,11 +303,14 @@ export function matchesQuery(query: string, haystack: Array<string | undefined>)
 	return tokens.every((token) => hay.includes(token));
 }
 
+export type BrowseSort = "priority" | "cost" | "time";
+
 export function browseItems(
 	state: OrchestraState,
 	run: Run | undefined,
 	scope: BrowseScope = "tasks",
 	query = "",
+	sort: BrowseSort = "priority",
 ): BrowseItem[] {
 	const items: BrowseItem[] = [];
 
@@ -322,6 +336,7 @@ export function browseItems(
 				dispatchId: dispatch?.id,
 				priority: statusPriority(status),
 				created: task.createdAt,
+				cost: dispatch?.usage.cost ?? 0,
 			});
 		}
 	} else if (scope === "workers") {
@@ -346,6 +361,7 @@ export function browseItems(
 				dispatchId: dispatch.id,
 				priority: statusPriority(dispatch.status),
 				created: dispatch.startedAt,
+				cost: dispatch.usage.cost,
 			});
 		}
 	} else {
@@ -362,11 +378,18 @@ export function browseItems(
 				runId: item.id,
 				priority: item.id === state.activeRunId ? 0 : 1,
 				created: item.createdAt,
+				cost: totalUsage(state, item.id).cost,
 			});
 		}
 	}
 
 	const filtered = items.filter((item) => matchesQuery(query, [item.title, item.id, item.meta, item.status]));
+	if (sort === "cost") {
+		return filtered.sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0) || a.title.localeCompare(b.title));
+	}
+	if (sort === "time") {
+		return filtered.sort((a, b) => b.created.localeCompare(a.created) || a.title.localeCompare(b.title));
+	}
 	return filtered.sort((a, b) => a.priority - b.priority || a.created.localeCompare(b.created) || a.title.localeCompare(b.title));
 }
 

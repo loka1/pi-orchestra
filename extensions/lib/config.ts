@@ -45,6 +45,18 @@ export interface OrchestraConfig {
 	 * MCP servers, interactive gates and other extensions the coordinator has loaded.
 	 */
 	workerIsolation: boolean;
+	/** Default cost ceiling per worker in USD (0 = off). */
+	budgetUsdPerWorker: number;
+	/** Cost ceiling for a whole run in USD; once reached, no new workers start (0 = off). */
+	budgetUsdPerRun: number;
+	/** Wall-clock ceiling per worker: wrap up, then stop (0 = off, `timeoutMs` still applies). */
+	budgetMsPerWorker: number;
+	/** Grace before a worker that exceeded `budgetMsPerWorker` is stopped. */
+	budgetGraceMs: number;
+	/** Silence (no events) before a worker is flagged as stalled; 0 = off. */
+	stallMs: number;
+	/** What to do about a stalled worker. */
+	stallAction: "notify" | "abort";
 	/** Maximum rows in the always-on widget (hint row excluded). */
 	widgetMaxLines: number;
 	/** Show settled/done rows in the widget instead of collapsing them into a counter. */
@@ -68,6 +80,12 @@ export const DEFAULT_CONFIG: OrchestraConfig = {
 	notifyOnSettle: true,
 	sessionMode: "no-session",
 	workerIsolation: true,
+	budgetUsdPerWorker: 0,
+	budgetUsdPerRun: 0,
+	budgetMsPerWorker: 0,
+	budgetGraceMs: 60_000,
+	stallMs: 600_000,
+	stallAction: "notify",
 	widgetMaxLines: 8,
 	widgetShowSettled: false,
 	providerExtensions: [],
@@ -108,6 +126,20 @@ function coerce(base: OrchestraConfig, patch: Record<string, unknown>): Orchestr
 	if (typeof patch.stateDir === "string" && patch.stateDir.trim()) next.stateDir = patch.stateDir.trim();
 	if (patch.sessionMode === "no-session" || patch.sessionMode === "session") next.sessionMode = patch.sessionMode;
 	if (typeof patch.workerIsolation === "boolean") next.workerIsolation = patch.workerIsolation;
+	if (typeof patch.budgetUsdPerWorker === "number" && patch.budgetUsdPerWorker >= 0) {
+		next.budgetUsdPerWorker = patch.budgetUsdPerWorker;
+	}
+	if (typeof patch.budgetUsdPerRun === "number" && patch.budgetUsdPerRun >= 0) {
+		next.budgetUsdPerRun = patch.budgetUsdPerRun;
+	}
+	if (typeof patch.budgetMsPerWorker === "number" && patch.budgetMsPerWorker >= 0) {
+		next.budgetMsPerWorker = patch.budgetMsPerWorker;
+	}
+	if (typeof patch.budgetGraceMs === "number" && patch.budgetGraceMs >= 0) {
+		next.budgetGraceMs = patch.budgetGraceMs;
+	}
+	if (typeof patch.stallMs === "number" && patch.stallMs >= 0) next.stallMs = patch.stallMs;
+	if (patch.stallAction === "notify" || patch.stallAction === "abort") next.stallAction = patch.stallAction;
 	if (typeof patch.widgetMaxLines === "number" && patch.widgetMaxLines > 0) {
 		next.widgetMaxLines = Math.floor(patch.widgetMaxLines);
 	}

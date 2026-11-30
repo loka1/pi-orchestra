@@ -8,7 +8,7 @@
 
 import { getSelectListTheme } from "@earendil-works/pi-coding-agent";
 import { Key, SelectList, type SelectListTheme, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
-import type { BrowseItem, BrowseScope } from "../lib/format.ts";
+import type { BrowseItem, BrowseScope, BrowseSort } from "../lib/format.ts";
 import { shortId } from "../lib/format.ts";
 
 export type BrowseResult =
@@ -16,17 +16,24 @@ export type BrowseResult =
 	| { kind: "open"; item: BrowseItem }
 	| { kind: "message"; item: BrowseItem }
 	| { kind: "stop"; item: BrowseItem }
+	| { kind: "stopMany"; items: BrowseItem[] }
+	| { kind: "retry"; items: BrowseItem[] }
+	| { kind: "copy"; items: BrowseItem[] }
 	| { kind: "follow"; item: BrowseItem }
+	| { kind: "log"; item: BrowseItem }
 	| { kind: "useRun"; item: BrowseItem };
 
 export interface BrowseSession {
 	scope: BrowseScope;
 	filter: string;
 	selectedId?: string;
+	sort?: BrowseSort;
+	/** Ids ticked with space, for bulk actions. */
+	marked?: string[];
 }
 
 export interface BrowseHooks {
-	items: (scope: BrowseScope, filter: string) => BrowseItem[];
+	items: (scope: BrowseScope, filter: string, sort: BrowseSort) => BrowseItem[];
 	title: () => string;
 	initial?: Partial<BrowseSession>;
 	/** Called once while mounted so the host can repaint the component on state changes. */
@@ -59,7 +66,11 @@ export function createBrowseComponent(
 		scope: hooks.initial?.scope ?? "tasks",
 		filter: hooks.initial?.filter ?? "",
 		selectedId: hooks.initial?.selectedId,
+		sort: hooks.initial?.sort ?? "priority",
+		marked: hooks.initial?.marked ?? [],
 	};
+	let marked = new Set<string>(session.marked ?? []);
+	const currentItems = () => hooks.items(session.scope, session.filter, session.sort ?? "priority");
 
 	let searching = false;
 	let list: SelectList | undefined;
@@ -79,8 +90,10 @@ export function createBrowseComponent(
 	hooks.onMount?.(repaintSoon);
 
 	function rebuild(force = false): SelectList {
-		const items = hooks.items(session.scope, session.filter);
-		const nextSignature = `${session.scope}|${session.filter}|${items.map((item) => `${item.id}:${item.status}`).join(",")}`;
+		const items = currentItems();
+		const nextSignature = `${session.scope}|${session.filter}|${session.sort}|${[...marked].sort().join(",")}|${items
+			.map((item) => `${item.id}:${item.status}`)
+			.join(",")}`;
 		if (list && !force && nextSignature === signature) return list;
 		signature = nextSignature;
 
@@ -89,7 +102,7 @@ export function createBrowseComponent(
 		const next = new SelectList(
 			items.map((item) => ({
 				value: item.id,
-				label: `${item.glyph} ${fitLabel(item.title)}`,
+				label: `${marked.has(item.id) ? "▣" : item.glyph} ${fitLabel(item.title)}`,
 				description: `${item.status}${item.meta ? ` · ${item.meta}` : ""}`,
 			})),
 			maxVisible,
@@ -126,7 +139,7 @@ export function createBrowseComponent(
 	function footer(): string {
 		const keys = searching
 			? "type to filter · enter keep · esc clear"
-			: "↑↓ move · enter open · tab scope · m message · x stop · f follow · o use run · q quit";
+			: `↑↓ · ⏎ · space mark${marked.size ? `(${marked.size})` : ""} · x stop · r retry · c copy · d log · m msg · s/t sort · tab · q quit`;
 		return theme.fg("dim", keys);
 	}
 
@@ -175,9 +188,7 @@ export function createBrowseComponent(
 		if (keybindings.matches(data, "tui.select.confirm")) {
 			const selected = active.getSelectedItem();
 			if (!selected) return;
-			const item = hooks
-				.items(session.scope, session.filter)
-				.find((candidate) => candidate.id === selected.value);
+			const item = currentItems().find((candidate) => candidate.id === selected.value);
 			if (item) done({ kind: "open", item });
 			return;
 		}
@@ -188,8 +199,14 @@ export function createBrowseComponent(
 			repaintSoon();
 			return;
 		}
-		if (data === "/" || data === "s") {
+		if (data === "/") {
 			searching = true;
+			repaintSoon();
+			return;
+		}
+		if (data === "s" || data === "t") {
+			session.sort = data === "s" ? "cost" : "time";
+			rebuild(true);
 			repaintSoon();
 			return;
 		}
@@ -210,19 +227,52 @@ export function createBrowseComponent(
 		}
 
 		const selected = active.getSelectedItem();
-		const item = selected
-			? hooks.items(session.scope, session.filter).find((candidate) => candidate.id === selected.value)
-			: undefined;
+		const item = selected ? currentItems().find((candidate) => candidate.id === selected.value) : undefined;
+		// Bulk actions use the marked set when there is one, otherwise the cursor row.
+		const targets = (): BrowseItem[] => {
+			const items = currentItems();
+			const picked = items.filter((candidate) => marked.has(candidate.id));
+			if (picked.length > 0) return picked;
+			return item ? [item] : [];
+		};
 
 		switch (data) {
-			case "m":
-				if (item) done({ kind: "message", item });
+			case " ":
+				if (!item) return;
+				if (marked.has(item.id)) marked.delete(item.id);
+				else marked.add(item.id);
+				session.marked = [...marked];
+				rebuild(true);
+				repaintSoon();
 				return;
-			case "x":
-				if (item) done({ kind: "stop", item });
+			case "c": {
+				const picked = targets();
+				if (picked.length > 0) done({ kind: "copy", items: picked });
 				return;
+			}
+			case "m": {
+				if (marked.size === 0 && item) done({ kind: "message", item });
+				else if (marked.size > 1) done({ kind: "message", item: targets()[0] as BrowseItem });
+				else if (item) done({ kind: "message", item });
+				return;
+			}
+			case "r": {
+				const picked = targets();
+				if (picked.length > 0) done({ kind: "retry", items: picked });
+				return;
+			}
+			case "x": {
+				const picked = targets();
+				if (picked.length === 0) return;
+				if (picked.length === 1) done({ kind: "stop", item: picked[0] as BrowseItem });
+				else done({ kind: "stopMany", items: picked });
+				return;
+			}
 			case "f":
 				if (item) done({ kind: "follow", item });
+				return;
+			case "d":
+				if (item) done({ kind: "log", item });
 				return;
 			case "o":
 				if (item) done({ kind: "useRun", item });
@@ -258,6 +308,8 @@ export function createBrowseComponent(
 export interface DetailOptions {
 	title: string;
 	lines: () => string[];
+	/** Start at the tail and keep following (used for the live log pager). */
+	follow?: boolean;
 	onMount?: (repaint: () => void) => void;
 }
 
@@ -269,6 +321,7 @@ export function createDetailComponent(
 	options: DetailOptions,
 ) {
 	let offset = 0;
+	let following = options.follow ?? false;
 	let cachedWidth = -1;
 	let cachedLines: string[] | undefined;
 
@@ -289,17 +342,20 @@ export function createDetailComponent(
 			if (cachedLines && cachedWidth === width) return cachedLines;
 			const all = options.lines();
 			const size = windowSize();
+			if (following) offset = Math.max(0, all.length - size);
 			offset = Math.max(0, Math.min(offset, Math.max(0, all.length - size)));
 			const view = all.slice(offset, offset + size);
-			const scroll =
-				all.length > size ? theme.fg("dim", ` ${offset + 1}-${offset + view.length}/${all.length}`) : "";
+			const scrollParts: string[] = [];
+			if (all.length > size) scrollParts.push(` ${offset + 1}-${offset + view.length}/${all.length}`);
+			scrollParts.push(following ? "follow: on" : "follow: off");
+			const scroll = theme.fg("dim", scrollParts.join(" · "));
 			const lines = [
 				truncateToWidth(theme.bold(options.title), width),
 				scroll,
 				"",
 				...view.map((line) => truncateToWidth(line, width)),
 				"",
-				theme.fg("dim", "↑↓ scroll · pgup/pgdn page · esc back · q back"),
+				theme.fg("dim", "↑↓ scroll · pgup/pgdn page · f follow · esc back · q back"),
 			];
 			cachedWidth = width;
 			cachedLines = lines;
@@ -311,12 +367,34 @@ export function createDetailComponent(
 				return;
 			}
 			const size = windowSize();
-			if (keybindings.matches(data, "tui.select.up") || data === "k") offset -= 1;
-			else if (keybindings.matches(data, "tui.select.down") || data === "j") offset += 1;
-			else if (keybindings.matches(data, "tui.select.pageUp")) offset -= size;
+			if (data === "f") {
+				// Follow the tail (live) or freeze the view where it is.
+				following = !following;
+				if (following) offset = Number.MAX_SAFE_INTEGER;
+				repaintSoon();
+				return;
+			}
+			if (keybindings.matches(data, "tui.select.up") || data === "k") {
+				following = false;
+				offset -= 1;
+			}
+			else if (keybindings.matches(data, "tui.select.down") || data === "j") {
+				following = false;
+				offset += 1;
+			}
+			else if (keybindings.matches(data, "tui.select.pageUp")) {
+				following = false;
+				offset -= size;
+			}
 			else if (keybindings.matches(data, "tui.select.pageDown") || data === " ") offset += size;
-			else if (matchesKey(data, Key.home)) offset = 0;
-			else if (matchesKey(data, Key.end)) offset = Number.MAX_SAFE_INTEGER;
+			else if (matchesKey(data, Key.home)) {
+				following = false;
+				offset = 0;
+			}
+			else if (matchesKey(data, Key.end)) {
+				following = true;
+				offset = Number.MAX_SAFE_INTEGER;
+			}
 			else return;
 			repaintSoon();
 		},
