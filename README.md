@@ -12,7 +12,7 @@ A [pi](https://github.com/earendil-works/pi-mono) extension that **lets one pi s
 
 <img src="assets/preview.png" alt="pi-orchestra: the worker widget above the editor and the /orchestra browse list" width="100%">
 
-*The always-on widget stays small; `/orchestra browse` is where you search, tail a transcript, stop or retry a worker — and now mark several at once.*
+*The always-on widget stays small; `/orchestra browse` is where you search, read a transcript, join a worker or stop one.*
 
 ```
 you (coordinator)                    worker (pi --mode rpc)
@@ -32,8 +32,9 @@ you (coordinator)                    worker (pi --mode rpc)
 - **Questions and gates.** A worker calls `orchestra_ask`; the coordinator answers with `orchestra_answer`. The question shows up as a message, and a gate is recorded in state.
 - **Steering and follow-ups.** `orchestra_send` steers a running worker mid-task, hands a settled one new work, or broadcasts one decision to every live worker at once.
 - **Resume and repair.** `worker_resume` reopens a worker's own session (no context lost); `worker_start retryOf=<id>` starts a fresh worker with the failed attempt and its evidence in the brief.
+- **Runs in the background.** Ending the turn is the normal move: workers keep going for hours (`timeoutMode: "idle"` restarts their clock on every event) and you are woken with the report.
 - **Budgets and a stall watchdog.** Cost and wall-clock ceilings per worker and per run, plus detection of a worker that stopped emitting events — distinct from the hard timeout that kills a long task.
-- **Transcript search and metrics.** `action=search` greps every worker log, `/orchestra grep` does the same from the prompt, and `action=export` writes the run's cost/turn timeline as JSONL.
+- **Searchable, measurable.** `action=search` (and `/orchestra grep`) greps every worker log, `action=metrics` shows cost and turns per worker with a spend timeline, and `action=export` / `action=report` write JSONL or a markdown run report.
 - **Joinable.** `/orchestra join <id>` (or `j` in the browser) opens one worker's conversation full-screen: what you asked, what it replied, thinking and tool calls, with a composer that steers a live worker or hands a settled one follow-up work. `esc` returns to the browser, `ctrl+g` to your own session.
 - **Reviewable.** Every dispatch records the git commit it started from, so `D` in the browser (or `action=diff`) shows exactly what that worker changed, and `action=report` writes a markdown run report for a PR.
 - **Self-correcting.** Dependency cycles are refused instead of deadlocking a run, `retries` re-dispatches a failed worker with the failure in the brief, and a coordinator restart tells orphaned processes (still alive) apart from lost ones — and can stop them.
@@ -54,11 +55,11 @@ pi install git:github.com/loka1/pi-orchestra
 The npm package carries the `repository`, `homepage` and `bugs` links, so its page
 points back here and at the [docs site](https://loka1.github.io/pi-orchestra/).
 
-Every release also ships a tarball asset, if you would rather pin a file:
+Every release attaches the same tarball, if you would rather pin a file:
 
 ```bash
-gh release download v0.5.0 --pattern '*.tgz'
-pi install ./loka1-pi-orchestra-0.5.0.tgz
+gh release download --pattern '*.tgz'      # newest release
+pi install ./loka1-pi-orchestra-*.tgz
 ```
 
 Try it without installing:
@@ -78,7 +79,7 @@ Give pi one instruction:
 ```
 Create the run goal "add input validation", then three tasks: audit the API handlers,
 write the validators, and update the tests (depending on the audit). Start a worker for
-each ready task, wait for them, and report per task with the evidence.
+each ready task, then report per task as they settle, with the evidence.
 ```
 
 Or drive it tool by tool:
@@ -89,7 +90,7 @@ orchestra action=task_create title="Audit handlers"
 orchestra action=task_create title="Write validators" deps=["<audit task id>"]
 orchestra action=worker_start taskId="<audit task id>"
 orchestra action=worker_start spec="Review src/api for missing validation and report a list."
-orchestra_wait timeoutMs=300000
+# end the turn here — each worker wakes you with its report when it settles
 cat .pi/orchestra/logs/<dispatch id>.jsonl      # or: /orchestra watch <id>
 ```
 
@@ -111,37 +112,55 @@ cat .pi/orchestra/logs/<dispatch id>.jsonl      # or: /orchestra watch <id>
 Tab completes after `/orchestra`: the subcommand first, then the live argument
 (dispatch, task, run or template ids, matched on id, status and title).
 
+**Look at the run**
+
 ```text
-/orchestra                     browse (interactive, TUI); status text elsewhere
+/orchestra                     the browser in TUI mode, the run summary elsewhere
 /orchestra browse [query]      browser pre-filtered with `query`
-/orchestra resume <id> [msg]   reopen a worker's own session (needs sessionMode: session)
-/orchestra retry <id> [note]   repair a failed worker: same spec, failure prepended
-/orchestra broadcast <msg>     send one message to every live worker
-/orchestra grep <text>         search every worker transcript
-/orchestra metrics             cost/turn table, spend timeline and delta vs the previous run
-/orchestra export [json]       write the run's metrics to .pi/orchestra/exports/
-/orchestra report              markdown run report written to .pi/orchestra/exports/<run>.md
-/orchestra diff <id>           what that worker changed since it started (git diff)
-/orchestra budget [usd]        show spend / raise the run's cost ceiling
-/orchestra prune [days]        delete archived runs and orphaned logs older than N days
-/orchestra archive [keep]      move finished runs to .pi/orchestra/archive/
-/orchestra open <id>           detail of one task/worker/run (task + transcript)
-/orchestra join <id>           joined chat with a worker (type into it; esc back)
-/orchestra chat <id>           the same conversation as text (print/RPC modes)
-/orchestra find <query>        text search across tasks
-/orchestra status              summary of the active run (tasks + workers + usage)
-/orchestra tasks               task list with readiness and dispatch ids
-/orchestra workers             worker table: status, turns, tools, cost
-/orchestra read <id>           compact transcript of a worker (tool calls + replies)
+/orchestra status              summary, task table and worker table of the active run
+/orchestra runs                runs, newest first (→ marks the active one)
+/orchestra use <id>            make a run the active one
+/orchestra tasks               tasks with readiness and dispatch ids
+/orchestra workers             workers with status, turns, tools and cost
+/orchestra questions           pending questions and gates
+```
+
+**Work with one worker**
+
+```text
+/orchestra open <id>           detail of a task, worker or run, with transcript tail
+/orchestra read <id>           compact transcript (tool calls and replies)
+/orchestra join <id>           joined chat: read it and type into it
+/orchestra chat <id>           the same conversation as plain text
 /orchestra watch <id>          live transcript in the widget (tail)
 /orchestra unwatch             stop watching
 /orchestra stop <id>           abort and stop a worker
-/orchestra runs                runs, newest first (→ = active)
-/orchestra use <id>            make a run the active one
-/orchestra templates           run templates (/orchestra template <name> to start one)
-/orchestra questions           pending questions/gates
+/orchestra retry <id> [note]   repair a failure: same spec, failure prepended
+/orchestra resume <id> [msg]   reopen the worker's own session
+/orchestra diff <id>           what it changed since it started (git diff)
+/orchestra broadcast <msg>     one message to every live worker
+```
+
+**Cost, search and reports**
+
+```text
+/orchestra metrics             cost and turns per worker, spend timeline, delta vs the last run
+/orchestra report              markdown run report → .pi/orchestra/exports/<run>.md
+/orchestra export [json]       the run's cost/turn timeline → .pi/orchestra/exports/
+/orchestra budget [usd]        show spend, or raise the run's cost ceiling
+/orchestra grep <text>         search every worker transcript
+/orchestra find <query>        filter tasks, workers and runs
+```
+
+**Setup and upkeep**
+
+```text
+/orchestra templates           list run templates
+/orchestra template <name>     create a run from a template
 /orchestra config              state dir, config sources, effective config
-/orchestra back                leave a joined chat (inside the composer: /back, /exit)
+/orchestra archive [keep]      move finished runs to .pi/orchestra/archive/
+/orchestra prune [days]        delete archived runs and orphaned files older than N days
+/orchestra back                leave a joined chat (inside it: /back, /exit)
 ```
 
 → [Commands](https://loka1.github.io/pi-orchestra/Commands.html): complete command and action reference.
@@ -150,13 +169,23 @@ Tab completes after `/orchestra`: the subcommand first, then the live argument
 
 | Tool | Purpose |
 |---|---|
-| `orchestra` | Control plane: `status`, `run_create`, `run_list`, `run_use`, `task_create`, `task_list`, `task_update`, `worker_start`, `worker_resume`, `worker_list`, `worker_show`, `worker_read`, `worker_stop`, `worker_keep_open`, `worker_send`, `wait`, `answer`, `gate_list`, `search`, `chat`, `diff`, `metrics`, `report`, `export`, `budget`, `prune`, `archive`, `templates`, `reset`. |
-| `orchestra_wait` | Block until one dispatch (or every live worker) settles, a question arrives, or the timeout fires. |
-| `orchestra_send` | Steer a running worker, or give a settled worker follow-up work. |
-| `orchestra_answer` | Answer a blocking question (`questionId` comes from a question message or `gate_list`). |
-| `orchestra_ask` | *Worker side only.* Ask the coordinator a question and block until it answers. |
+| `orchestra` | Control plane: one `action` per call (listed below). |
+| `orchestra_wait` | Block until a dispatch (or every live worker) settles, a question arrives, or the timeout fires. |
+| `orchestra_send` | Steer a running worker, give a settled one follow-up work, or `dispatch="*"` to message every live worker. |
+| `orchestra_answer` | Answer a blocking question; the worker resumes as soon as it is written. |
+| `orchestra_ask` | *Worker side only.* Ask the coordinator and block until it answers. |
 
-→ [Commands](https://loka1.github.io/pi-orchestra/Commands.html): complete command and action reference.
+`orchestra` actions, by area:
+
+```text
+runs       run_create, run_list, run_use
+tasks      task_create, task_list, task_update
+workers    worker_start, worker_resume, worker_list, worker_show, worker_read,
+           worker_stop, worker_keep_open, worker_send
+flow       wait, answer, gate_list
+inspect    status, search, chat, diff, metrics, report, export
+upkeep     budget, prune, archive, templates, reset
+```
 
 ## Browsing
 
@@ -164,26 +193,33 @@ A widget cannot take keyboard focus, so the interactive surface is `/orchestra`
 (or `/orchestra browse`), which opens a full-screen list in TUI mode. Print and
 RPC modes get the same content as text.
 
+**Navigation**
+
 | Key | Action |
 | --- | --- |
-| `↑` `↓` | move |
-| `PgUp` `PgDn`, `home` `end`, `g` `G` | page, first/last row (`ctrl+d`/`ctrl+u` = half page) |
-| `/`, then type | fuzzy search over title, id, agent, meta and status |
-| `space` | mark the row (▣) for bulk actions |
-| `D` | diff of what that worker changed since it started |
-| `s` / `t` | sort by cost / by time (default: urgency) |
-| `esc` | clear the search, then close |
+| `↑` `↓` | move one row |
+| `PgUp` `PgDn` / `ctrl+d` `ctrl+u` | page / half page |
+| `home` `end` / `g` `G` | first and last row |
 | `tab` | switch scope: tasks → workers → runs |
-| `enter` | detail: metadata, report and transcript tail (scrollable) |
-| `m` | message the worker (opens the editor, prefilled empty) |
-| `x` | stop the worker, or every marked one (asks first) |
-| `r` | retry the worker, or every marked one (`retryOf`) |
-| `c` | put the marked (or current) dispatch ids in the editor |
-| `j` | join the worker's chat (see below) |
-| `d` | full transcript of the worker, tail-following |
-| `f` | follow the worker in the widget |
-| `o` | make the highlighted run active |
+| `/`, then type | search over title, id, agent, meta and status (field terms below) |
+| `enter` | detail: metadata, report and transcript tail |
+| `esc` | clear the search, then close |
 | `q` | close |
+
+**Actions**
+
+| Key | Action |
+| --- | --- |
+| `space` | mark the row (▣); `x`, `r` and `c` then apply to every mark |
+| `x` / `r` | stop / retry the highlighted worker, or every marked one |
+| `m` | message the worker (opens the editor) |
+| `c` | put the marked (or current) dispatch ids in the editor |
+| `j` | join the worker's chat |
+| `d` | full transcript, tail-following |
+| `D` | diff of what the worker changed since it started |
+| `f` | follow the worker in the widget |
+| `o` | make the highlighted run the active one |
+| `s` / `t` | sort by cost / by time (default: urgency) |
 
 Search understands fields, not just words: `status:failed`, `agent:reviewer`,
 `kind:worker`, `run:ab12`, `cost:>0.1`, `turns:>=8`, combined with free text
@@ -191,11 +227,13 @@ Search understands fields, not just words: `status:failed`, `agent:reviewer`,
 `filter` and in the non-TUI `/orchestra find`.
 
 The detail pane scrolls, and its transcript tails live: opening a log pager
-starts at the end and keeps following (`f` toggles, scrolling pins it). Rows are
-sorted by urgency by default, so a worker waiting on a question is always the
-first thing on screen; `s` and `t` re-sort by spend and recency. Status comes from the dispatch whenever one exists: a
-task whose worker settled never shows a failure glyph, and a timeout keeps its
-`⏱ n m` marker.
+starts at the end and keeps following (`f` toggles inside the pager, scrolling
+pins it).
+
+Rows are sorted by urgency by default, so a worker waiting on a question is
+always the first thing on screen; `s` and `t` re-sort by spend and recency.
+Status comes from the dispatch whenever one exists: a task whose worker settled
+never shows a failure glyph, and a timeout keeps its `⏱ n m` marker.
 
 The always-on widget is deliberately small: it renders the top
 `widgetMaxLines` rows plus `+N more · /orchestra browse`, and collapses settled
@@ -353,7 +391,7 @@ nothing the worker learned is lost.
 
 → [Configuration](https://loka1.github.io/pi-orchestra/Configuration.html): every setting and default.
 
-## Cycles, retention and limits
+## Dependencies, retention and cleanup
 
 `task_create deps=` and `task_update deps=` refuse a dependency loop and print
 the path (`A -> C -> B -> A`), so a typo cannot silently deadlock a run; a cycle
@@ -364,7 +402,7 @@ than the window — live state is never touched.
 
 → [Configuration](https://loka1.github.io/pi-orchestra/Configuration.html): every setting and default.
 
-## Split decisions and search
+## Broadcasting, search and redaction
 
 `orchestra_send dispatch="*"` (or `/orchestra broadcast <msg>`) delivers one
 message to every live worker and reports per-worker success — the cheap way to
@@ -442,6 +480,7 @@ Merged from JSON files (project wins over global):
   "defaultAgent": "worker",
   "inheritModel": true,
   "timeoutMs": 900000,
+  "timeoutMode": "total",
   "keepOpen": true,
   "notifyOnSettle": true,
   "workerIsolation": true,
@@ -459,7 +498,7 @@ Merged from JSON files (project wins over global):
   "retries": 0,
   "retryBackoffMs": 2000,
   "agents": {
-    "reviewer": { "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": ["read", "grep", "ls"] }
+    "reviewer": { "model": "claude-sonnet-4-5", "thinking": "high", "tools": ["read", "grep", "ls"] }
   }
 }
 ```
@@ -472,7 +511,7 @@ Merged from JSON files (project wins over global):
 | `providerExtensions` | `[]` | Extra extension files (or `npm:`/`git:` specs) an isolated worker should load, typically a provider package. Usually discovered automatically. |
 | `timeoutMs` | `900000` | Hard limit per worker; it is stopped (and marked `timeout`) after this. `0` disables it; overridable per dispatch with `worker_start timeoutMs=`. |
 | `timeoutMode` | `"total"` | How `timeoutMs` is measured. `"idle"` restarts the clock on every worker event, so only silence that long stops it — use it for multi-hour jobs. |
-| `keepOpen` | `true` | Keep a settled worker's process alive so `orchestra_send` can talk to it. Set `false` to reap on settle. |
+| `keepOpen` | `false` | Keep a settled worker's process alive so `orchestra_send` can hand it follow-up work. `false` reaps it on settle; the error then points at `worker_resume` (needs `sessionMode: "session"`) or a fresh dispatch. |
 | `notifyOnSettle` | `true` | Wake the coordinator when a worker settles or asks a question. |
 | `workerIsolation` | `true` | Start workers with `--no-extensions -e <this extension>` (no MCP, no interactive gates). |
 | `sessionMode` | `"no-session"` | `"session"` keeps worker sessions on disk so `worker_resume` can reopen one. |
@@ -519,15 +558,14 @@ warning instead of silently running something else. `worker_start`, `worker_show
 
 ## Agents
 
-Workers use the same agent definitions as pi's bundled subagent example — markdown with YAML frontmatter:
+Workers use the same agent definitions as pi's bundled subagent example — markdown with YAML frontmatter. `name` and `description` are required; `tools`, `model`, `provider` and `thinking` are optional and fall back to the config and the coordinator:
 
 ```markdown
 ---
 name: reviewer
 description: Read-only code review
 tools: read, grep, find, ls, bash
-model: deepseek/deepseek-v4.1-flash
-provider: commandcode
+model: claude-sonnet-4-5     # or provider/model, see below
 thinking: high
 ---
 You review code and report findings ordered by severity. You do not edit files.
@@ -540,12 +578,13 @@ Locations: `~/.pi/agent/agents/*.md` (user) and `.pi/agents/*.md` (project, over
 ## How it works
 
 1. `worker_start` creates a dispatch in `.pi/orchestra/state.json`, writes the agent prompt to `.pi/orchestra/prompts/<id>.md`, and spawns
-   `pi --mode rpc --no-session --no-extensions -e orchestra.ts [--model …] [--thinking …] [--tools …]`.
+   `pi --mode rpc --no-session --no-extensions -e orchestra.ts [--model …] [--thinking …] [--tools …]`
+   (`--session-id` instead of `--no-session` when `sessionMode: "session"`).
 2. The worker gets a preamble with its task and the `orchestra_ask` tool. It works autonomously.
 3. Its stdout events are appended to `.pi/orchestra/logs/<id>.jsonl`; the coordinator tracks turns, tool calls, tokens and cost from them.
 4. On `agent_settled` the coordinator records the final text, closes the task, refreshes dependents and wakes you with a report.
 5. Questions travel as files under `.pi/orchestra/mail/<dispatch>/`: the worker blocks on `orchestra_ask`, the coordinator polls once a second, surfaces the question, and `orchestra_answer` writes the answer file that unblocks it.
-6. On session shutdown every worker is aborted and stopped (SIGTERM, then SIGKILL after five seconds).
+6. On session shutdown the workers this session started are aborted and stopped (SIGTERM, then SIGKILL after five seconds). A process that survives a crash is rebuilt on load as `orphaned` (live pid, still stoppable and resumable) or `lost` (pid gone) — a dispatch is authoritative for what actually happened.
 
 No ports, no daemon, no external state store. The only requirement is a working `pi` on `PATH` (or `workerCommand`).
 
@@ -562,8 +601,20 @@ No ports, no daemon, no external state store. The only requirement is a working 
 
 ## Documentation
 
-- **Docs site:** <https://loka1.github.io/pi-orchestra/> — every page in `wiki/` is built and deployed on each change (Installation, Configuration, Commands, Browsing, Workers).
-- **GitHub wiki:** the same pages are mirrored there once the wiki exists. GitHub only creates `<repo>.wiki.git` when a page is first saved in the web UI — no API call and no push can do it — so the `Sync wiki` workflow validates the pages and warns until that one-time step is done. The docs site does not have that prerequisite.
+The pages live in `wiki/` and are published to two places on every change:
+
+- **Docs site** — <https://loka1.github.io/pi-orchestra/> (GitHub Pages, built by the `Docs site` workflow from `scripts/wiki-site.mjs`)
+- **GitHub wiki** — <https://github.com/loka1/pi-orchestra/wiki> (mirrored there by the `Sync wiki` workflow)
+
+| Page | What it covers |
+| --- | --- |
+| [Installation](https://loka1.github.io/pi-orchestra/Installation.html) | install, upgrade, requirements |
+| [Configuration](https://loka1.github.io/pi-orchestra/Configuration.html) | every setting, defaults, agents, long jobs |
+| [Commands](https://loka1.github.io/pi-orchestra/Commands.html) | `/orchestra`, the tools, actions and filters |
+| [Browsing](https://loka1.github.io/pi-orchestra/Browsing.html) | the list, detail view, joining a worker |
+| [Workers](https://loka1.github.io/pi-orchestra/Workers.html) | processes, lifecycle, background work, isolation |
+
+`README.md` stays the overview; the wiki pages are the reference.
 
 ## Limitations
 

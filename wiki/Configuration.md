@@ -46,7 +46,7 @@ file is ignored as a whole, so a typo never stops pi from starting.
 | `inheritModel` | `true` | Workers inherit the coordinator's model when the agent names none. |
 | `timeoutMs` | `900000` | Hard limit per worker. On expiry the worker is stopped and marked `timeout`. `0` = no limit. |
 | `timeoutMode` | `"total"` | How `timeoutMs` is measured: `"total"` from spawn, or `"idle"` — restarted on every worker event, so only silence that long stops it. |
-| `keepOpen` | `true` | Keep a settled worker alive so `orchestra_send` can hand it follow-up work. `false` reaps it on settle. |
+| `keepOpen` | `false` | Keep a settled worker alive so `orchestra_send` can hand it follow-up work. `false` reaps it on settle; `worker_resume` needs `sessionMode: "session"`. |
 | `notifyOnSettle` | `true` | Wake the coordinator when a worker settles or asks a question. |
 | `workerIsolation` | `true` | Start workers with `--no-extensions -e <this extension>`: no MCP, no other extensions, no interactive gates, no recursive dispatch. |
 | `sessionMode` | `"no-session"` | `"session"` keeps worker sessions in pi's session store so `worker_resume` can reopen one. |

@@ -1879,8 +1879,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 	) {
 		const worker = runtime.workers.get(dispatch.id);
 		if (!worker || worker.exited) {
+			const options = dispatch.sessionId
+				? `Resume it to keep its context: orchestra action=worker_resume dispatch=${dispatch.id}.`
+				: `Set sessionMode: "session" to make settled workers resumable.`;
 			throw new Error(
-				`Worker ${dispatch.id} has no live process (status ${dispatch.status}). Start a new worker with the previous result as context, or set keepOpen=true in .pi/orchestra.json so settled workers stay reachable.`,
+				`Worker ${dispatch.id} has no live process (status ${dispatch.status}). ${options} Or start a new dispatch with the previous result as context, and keepOpen=true in .pi/orchestra.json so settled workers stay reachable.`,
 			);
 		}
 		dispatch.status = worker.settled ? "running" : dispatch.status;
