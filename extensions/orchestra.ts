@@ -1191,7 +1191,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					const run = createRun(runtime.state, {
 						name: params.name,
 						goal: params.goal,
-						budgetUsd: params.budgetUsd,
+						budgetUsd: params.budgetUsd ?? (runtime.config.budgetUsdPerRun || undefined),
 					});
 					persist();
 					return textResult(
