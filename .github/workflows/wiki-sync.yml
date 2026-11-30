@@ -88,9 +88,19 @@ jobs:
           rm -rf /tmp/wiki
           git clone --quiet "https://x-access-token:${WIKI_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git" /tmp/wiki
 
-          # Replace every page with the version-controlled set (sidebars included).
+          # Replace every page with the version-controlled set.
           find /tmp/wiki -maxdepth 1 -name '*.md' -delete
           cp "$GITHUB_WORKSPACE"/wiki/*.md /tmp/wiki/
+
+          # GitHub renders _Sidebar.md next to every page; keep it in sync with
+          # the page list so the wiki is navigable.
+          {
+            echo "- [[Home]]"
+            for file in "$GITHUB_WORKSPACE"/wiki/*.md; do
+              page=$(basename "$file" .md)
+              [ "$page" = "Home" ] || echo "- [[$page]]"
+            done
+          } > /tmp/wiki/_Sidebar.md
 
           cd /tmp/wiki
           git add -A
