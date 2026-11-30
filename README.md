@@ -98,6 +98,9 @@ cat .pi/orchestra/logs/<dispatch id>.jsonl      # or: /orchestra watch <id>
 
 ## Commands
 
+Tab completes after `/orchestra`: the subcommand first, then the live argument
+(dispatch, task, run or template ids, matched on id, status and title).
+
 ```text
 /orchestra                     browse (interactive, TUI); status text elsewhere
 /orchestra browse [query]      browser pre-filtered with `query`
