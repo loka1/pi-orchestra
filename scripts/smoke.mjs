@@ -575,6 +575,32 @@ await test("templates parse into a run and ordered tasks", () => {
 	rmSync(home, { recursive: true, force: true });
 });
 
+await test("browse items can be sorted by cost or recency", () => {
+	const state = loadState(root);
+	const run = activeRun(state);
+	const cheap = createTask(state, { runId: run.id, title: "cheap task" });
+	const pricey = createTask(state, { runId: run.id, title: "pricey task" });
+	const older = createDispatch(state, { runId: run.id, taskId: cheap.id, agent: "worker", spec: "x", keepOpen: false });
+	const newer = createDispatch(state, { runId: run.id, taskId: pricey.id, agent: "worker", spec: "x", keepOpen: false });
+	older.startedAt = "2026-01-01T00:00:00.000Z";
+	newer.startedAt = "2026-02-01T00:00:00.000Z";
+	older.usage.cost = 0.01;
+	newer.usage.cost = 0.4;
+
+	const byCost = browseItems(state, run, "workers", "", "cost");
+	assert.equal(byCost[0]?.dispatchId, newer.id, "most expensive first");
+	const byTime = browseItems(state, run, "workers", "", "time");
+	const timeOrder = byTime.map((item) => item.dispatchId);
+	assert.ok(
+		timeOrder.indexOf(newer.id) < timeOrder.indexOf(older.id),
+		`newest of the two first: ${timeOrder.join(",")}`,
+	);
+	const byPriority = browseItems(state, run, "workers", "", "priority");
+	assert.ok(byPriority.length >= 2);
+	const priorities = byPriority.map((item) => item.priority);
+	assert.deepEqual(priorities, [...priorities].sort((a, b) => a - b), "priority order is ascending");
+});
+
 await test("stalled workers are visible and budget keys load", () => {
 	const state = loadState(root);
 	const run = createRun(state, { name: "budgeted", budgetUsd: 0.5 });

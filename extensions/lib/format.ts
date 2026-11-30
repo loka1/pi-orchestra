@@ -291,6 +291,8 @@ export interface BrowseItem {
 	dispatchId?: string;
 	priority: number;
 	created: string;
+	/** Spend so far, used by the cost sort. */
+	cost?: number;
 }
 
 /** AND over whitespace-separated tokens, case-insensitive substring match. */
@@ -301,11 +303,14 @@ export function matchesQuery(query: string, haystack: Array<string | undefined>)
 	return tokens.every((token) => hay.includes(token));
 }
 
+export type BrowseSort = "priority" | "cost" | "time";
+
 export function browseItems(
 	state: OrchestraState,
 	run: Run | undefined,
 	scope: BrowseScope = "tasks",
 	query = "",
+	sort: BrowseSort = "priority",
 ): BrowseItem[] {
 	const items: BrowseItem[] = [];
 
@@ -331,6 +336,7 @@ export function browseItems(
 				dispatchId: dispatch?.id,
 				priority: statusPriority(status),
 				created: task.createdAt,
+				cost: dispatch?.usage.cost ?? 0,
 			});
 		}
 	} else if (scope === "workers") {
@@ -355,6 +361,7 @@ export function browseItems(
 				dispatchId: dispatch.id,
 				priority: statusPriority(dispatch.status),
 				created: dispatch.startedAt,
+				cost: dispatch.usage.cost,
 			});
 		}
 	} else {
@@ -371,11 +378,18 @@ export function browseItems(
 				runId: item.id,
 				priority: item.id === state.activeRunId ? 0 : 1,
 				created: item.createdAt,
+				cost: totalUsage(state, item.id).cost,
 			});
 		}
 	}
 
 	const filtered = items.filter((item) => matchesQuery(query, [item.title, item.id, item.meta, item.status]));
+	if (sort === "cost") {
+		return filtered.sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0) || a.title.localeCompare(b.title));
+	}
+	if (sort === "time") {
+		return filtered.sort((a, b) => b.created.localeCompare(a.created) || a.title.localeCompare(b.title));
+	}
 	return filtered.sort((a, b) => a.priority - b.priority || a.created.localeCompare(b.created) || a.title.localeCompare(b.title));
 }
 

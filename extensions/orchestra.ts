@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 
 import { type AgentScope, discoverAgents, findAgent } from "./lib/agents.ts";
 import { type OrchestraConfig, DEFAULT_CONFIG, loadConfig, resolveStateDir } from "./lib/config.ts";
-import { type Dispatch, type Gate, type OrchestraState, type Task, activeRun, archiveRuns, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, newId, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
+import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, activeRun, archiveRuns, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, newId, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
 import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
 import {
@@ -573,6 +573,30 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		}
 		persist();
 		if (lastCtx) notify(lastCtx, note, "warning");
+	}
+
+	/** Stop a worker from the browser or the command: kill it, free the task, persist. */
+	async function stopDispatchNow(dispatch: Dispatch, note = "Stopped from the browser."): Promise<void> {
+		const worker = runtime.workers.get(dispatch.id);
+		if (worker) {
+			await worker.abort().catch(() => undefined);
+			await worker.stop().catch(() => undefined);
+			runtime.workers.delete(dispatch.id);
+		}
+		clearBudgetTimers(dispatch.id);
+		runtime.stalled.delete(dispatch.id);
+		dispatch.stopReason ??= "user";
+		dispatch.stopNote ??= note;
+		dispatch.status = "stopped";
+		dispatch.endedAt = nowIso();
+		const task = dispatch.taskId ? runtime.state.tasks[dispatch.taskId] : undefined;
+		if (task && task.dispatchId === dispatch.id) {
+			task.status = "pending";
+			task.dispatchId = undefined;
+			task.updatedAt = nowIso();
+		}
+		refreshTaskReadiness(runtime.state);
+		persist();
 	}
 
 	/** Cost ceiling for one worker, checked on every event it emits. */
@@ -1785,7 +1809,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					keybindings as never,
 					done,
 					{
-						items: (scope, filter) => browseItems(runtime.state, activeRun(runtime.state), scope, filter),
+						items: (scope, filter, sort) =>
+							browseItems(runtime.state, activeRun(runtime.state), scope, filter, sort),
 						title: () => {
 							const run = activeRun(runtime.state);
 							return run ? `orchestra — ${run.name} (${shortId(run.id)})` : "orchestra — no run";
@@ -1808,6 +1833,60 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			if (result.kind === "log") {
 				session.selectedId = result.item.id;
 				await showDetail(ctx, result.item, { transcriptLimit: 5000 });
+				continue;
+			}
+
+			if (result.kind === "copy") {
+				const ids = result.items.map((entry) => entry.dispatchId ?? entry.id);
+				ctx.ui.setEditorText(ids.join(" "));
+				notify(ctx, `Put ${ids.length} id(s) in the editor: ${ids.map(shortId).join(", ")}`, "info");
+				continue;
+			}
+			if (result.kind === "retry") {
+				const lines: string[] = [];
+				for (const entry of result.items) {
+					const previous = dispatchFor(entry);
+					if (!previous) {
+						lines.push(`✗ ${entry.title}: no worker to retry`);
+						continue;
+					}
+					try {
+						const { dispatch } = await startWorker({
+							ctx,
+							spec: previous.spec,
+							agentName: previous.agent,
+							taskId: previous.taskId,
+							model: previous.model,
+							provider: previous.provider,
+							thinking: previous.thinking,
+							tools: previous.tools,
+							budgetUsd: previous.budgetUsd,
+							budgetMs: previous.budgetMs,
+							retryOf: previous,
+						});
+						lines.push(`✓ ${shortId(previous.id)} → ${shortId(dispatch.id)}`);
+					} catch (error) {
+						lines.push(`✗ ${shortId(previous.id)}: ${error instanceof Error ? error.message : String(error)}`);
+					}
+				}
+				notify(ctx, `Retry:\n${lines.join("\n")}`);
+				continue;
+			}
+			if (result.kind === "stopMany") {
+				const targets = result.items
+					.map((entry) => dispatchFor(entry))
+					.filter((entry): entry is Dispatch => Boolean(entry));
+				if (targets.length === 0) {
+					notify(ctx, "Nothing running in the selection.", "warning");
+					continue;
+				}
+				const ok = await ctx.ui.confirm(
+					"Stop workers",
+					`Stop ${targets.length} worker(s): ${targets.map((entry) => shortId(entry.id)).join(", ")}?`,
+				);
+				if (!ok) continue;
+				for (const target of targets) await stopDispatchNow(target);
+				notify(ctx, `Stopped ${targets.length} worker(s).`, "info");
 				continue;
 			}
 
@@ -1844,20 +1923,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			if (result.kind === "stop") {
 				const ok = await ctx.ui.confirm("Stop worker", `Stop ${shortId(dispatch.id)} (${dispatch.agent})?`);
 				if (!ok) continue;
-				const worker = runtime.workers.get(dispatch.id);
-				if (worker) {
-					await worker.abort().catch(() => undefined);
-					await worker.stop().catch(() => undefined);
-					runtime.workers.delete(dispatch.id);
-				}
-				dispatch.status = "stopped";
-				dispatch.endedAt = nowIso();
-				if (dispatch.taskId) {
-					const task = runtime.state.tasks[dispatch.taskId];
-					if (task && task.dispatchId === dispatch.id) task.dispatchId = undefined;
-				}
-				refreshTaskReadiness(runtime.state);
-				persist();
+				await stopDispatchNow(dispatch);
 				notify(ctx, `Stopped ${shortId(dispatch.id)}.`, "info");
 				continue;
 			}

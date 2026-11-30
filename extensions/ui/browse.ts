@@ -8,7 +8,7 @@
 
 import { getSelectListTheme } from "@earendil-works/pi-coding-agent";
 import { Key, SelectList, type SelectListTheme, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
-import type { BrowseItem, BrowseScope } from "../lib/format.ts";
+import type { BrowseItem, BrowseScope, BrowseSort } from "../lib/format.ts";
 import { shortId } from "../lib/format.ts";
 
 export type BrowseResult =
@@ -16,6 +16,9 @@ export type BrowseResult =
 	| { kind: "open"; item: BrowseItem }
 	| { kind: "message"; item: BrowseItem }
 	| { kind: "stop"; item: BrowseItem }
+	| { kind: "stopMany"; items: BrowseItem[] }
+	| { kind: "retry"; items: BrowseItem[] }
+	| { kind: "copy"; items: BrowseItem[] }
 	| { kind: "follow"; item: BrowseItem }
 	| { kind: "log"; item: BrowseItem }
 	| { kind: "useRun"; item: BrowseItem };
@@ -24,10 +27,13 @@ export interface BrowseSession {
 	scope: BrowseScope;
 	filter: string;
 	selectedId?: string;
+	sort?: BrowseSort;
+	/** Ids ticked with space, for bulk actions. */
+	marked?: string[];
 }
 
 export interface BrowseHooks {
-	items: (scope: BrowseScope, filter: string) => BrowseItem[];
+	items: (scope: BrowseScope, filter: string, sort: BrowseSort) => BrowseItem[];
 	title: () => string;
 	initial?: Partial<BrowseSession>;
 	/** Called once while mounted so the host can repaint the component on state changes. */
@@ -60,7 +66,11 @@ export function createBrowseComponent(
 		scope: hooks.initial?.scope ?? "tasks",
 		filter: hooks.initial?.filter ?? "",
 		selectedId: hooks.initial?.selectedId,
+		sort: hooks.initial?.sort ?? "priority",
+		marked: hooks.initial?.marked ?? [],
 	};
+	let marked = new Set<string>(session.marked ?? []);
+	const currentItems = () => hooks.items(session.scope, session.filter, session.sort ?? "priority");
 
 	let searching = false;
 	let list: SelectList | undefined;
@@ -80,8 +90,10 @@ export function createBrowseComponent(
 	hooks.onMount?.(repaintSoon);
 
 	function rebuild(force = false): SelectList {
-		const items = hooks.items(session.scope, session.filter);
-		const nextSignature = `${session.scope}|${session.filter}|${items.map((item) => `${item.id}:${item.status}`).join(",")}`;
+		const items = currentItems();
+		const nextSignature = `${session.scope}|${session.filter}|${session.sort}|${[...marked].sort().join(",")}|${items
+			.map((item) => `${item.id}:${item.status}`)
+			.join(",")}`;
 		if (list && !force && nextSignature === signature) return list;
 		signature = nextSignature;
 
@@ -90,7 +102,7 @@ export function createBrowseComponent(
 		const next = new SelectList(
 			items.map((item) => ({
 				value: item.id,
-				label: `${item.glyph} ${fitLabel(item.title)}`,
+				label: `${marked.has(item.id) ? "▣" : item.glyph} ${fitLabel(item.title)}`,
 				description: `${item.status}${item.meta ? ` · ${item.meta}` : ""}`,
 			})),
 			maxVisible,
@@ -127,7 +139,7 @@ export function createBrowseComponent(
 	function footer(): string {
 		const keys = searching
 			? "type to filter · enter keep · esc clear"
-			: "↑↓ move · enter open · d log · tab scope · m message · x stop · f follow · o use run · q quit";
+			: `↑↓ move · ⏎ open · space mark${marked.size ? `(${marked.size})` : ""} · x stop · r retry · c copy · d log · m msg · s/t sort · f follow · tab scope · q quit`;
 		return theme.fg("dim", keys);
 	}
 
@@ -176,9 +188,7 @@ export function createBrowseComponent(
 		if (keybindings.matches(data, "tui.select.confirm")) {
 			const selected = active.getSelectedItem();
 			if (!selected) return;
-			const item = hooks
-				.items(session.scope, session.filter)
-				.find((candidate) => candidate.id === selected.value);
+			const item = currentItems().find((candidate) => candidate.id === selected.value);
 			if (item) done({ kind: "open", item });
 			return;
 		}
@@ -189,8 +199,14 @@ export function createBrowseComponent(
 			repaintSoon();
 			return;
 		}
-		if (data === "/" || data === "s") {
+		if (data === "/") {
 			searching = true;
+			repaintSoon();
+			return;
+		}
+		if (data === "s" || data === "t") {
+			session.sort = data === "s" ? "cost" : "time";
+			rebuild(true);
 			repaintSoon();
 			return;
 		}
@@ -211,17 +227,47 @@ export function createBrowseComponent(
 		}
 
 		const selected = active.getSelectedItem();
-		const item = selected
-			? hooks.items(session.scope, session.filter).find((candidate) => candidate.id === selected.value)
-			: undefined;
+		const item = selected ? currentItems().find((candidate) => candidate.id === selected.value) : undefined;
+		// Bulk actions use the marked set when there is one, otherwise the cursor row.
+		const targets = (): BrowseItem[] => {
+			const items = currentItems();
+			const picked = items.filter((candidate) => marked.has(candidate.id));
+			if (picked.length > 0) return picked;
+			return item ? [item] : [];
+		};
 
 		switch (data) {
-			case "m":
-				if (item) done({ kind: "message", item });
+			case " ":
+				if (!item) return;
+				if (marked.has(item.id)) marked.delete(item.id);
+				else marked.add(item.id);
+				session.marked = [...marked];
+				rebuild(true);
+				repaintSoon();
 				return;
-			case "x":
-				if (item) done({ kind: "stop", item });
+			case "c": {
+				const picked = targets();
+				if (picked.length > 0) done({ kind: "copy", items: picked });
 				return;
+			}
+			case "m": {
+				if (marked.size === 0 && item) done({ kind: "message", item });
+				else if (marked.size > 1) done({ kind: "message", item: targets()[0] as BrowseItem });
+				else if (item) done({ kind: "message", item });
+				return;
+			}
+			case "r": {
+				const picked = targets();
+				if (picked.length > 0) done({ kind: "retry", items: picked });
+				return;
+			}
+			case "x": {
+				const picked = targets();
+				if (picked.length === 0) return;
+				if (picked.length === 1) done({ kind: "stop", item: picked[0] as BrowseItem });
+				else done({ kind: "stopMany", items: picked });
+				return;
+			}
 			case "f":
 				if (item) done({ kind: "follow", item });
 				return;
