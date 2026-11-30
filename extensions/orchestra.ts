@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 
 import { type AgentScope, discoverAgents, findAgent } from "./lib/agents.ts";
 import { type OrchestraConfig, DEFAULT_CONFIG, loadConfig, resolveStateDir } from "./lib/config.ts";
-import { type Dispatch, type Gate, type OrchestraState, type Task, activeRun, archiveRuns, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, nowIso, refreshTaskReadiness, runOf, saveState, storePaths } from "./lib/state.ts";
+import { type Dispatch, type Gate, type OrchestraState, type Task, activeRun, archiveRuns, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
 import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
 import {
@@ -192,6 +192,10 @@ interface Runtime {
 	pollTimer?: NodeJS.Timeout;
 	uiTimer?: NodeJS.Timeout;
 	uiDirty: boolean;
+	/** Per-dispatch budget timers (wrap-up + hard stop). */
+	budgetTimers: Map<string, NodeJS.Timeout[]>;
+	stallTimer?: NodeJS.Timeout;
+	stalled: Set<string>;
 	lastWidget?: string;
 	watchId?: string;
 	widgetMounted?: boolean;
@@ -219,6 +223,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		state: { version: 1, seq: 0, runs: {}, tasks: {}, dispatches: {}, gates: {} },
 		workers: new Map(),
 		finalized: new Set(),
+		budgetTimers: new Map(),
+		stalled: new Set(),
 		uiDirty: true,
 		agentScope: "both",
 	};
@@ -294,13 +300,16 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			refreshUI(lastCtx);
 		}, 500);
 		runtime.uiTimer.unref?.();
+		startStallWatch();
 	}
 
 	function stopTimers(): void {
 		if (runtime.pollTimer) clearInterval(runtime.pollTimer);
 		if (runtime.uiTimer) clearInterval(runtime.uiTimer);
+		if (runtime.stallTimer) clearInterval(runtime.stallTimer);
 		runtime.pollTimer = undefined;
 		runtime.uiTimer = undefined;
+		runtime.stallTimer = undefined;
 	}
 
 	let lastCtx: ExtensionContext | undefined;
@@ -535,6 +544,128 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		}
 	}
 
+	function clearBudgetTimers(dispatchId: string): void {
+		const timers = runtime.budgetTimers.get(dispatchId);
+		if (!timers) return;
+		for (const timer of timers) clearTimeout(timer);
+		runtime.budgetTimers.delete(dispatchId);
+	}
+
+	/** End a dispatch from the coordinator side and record why it happened. */
+	async function stopDispatch(
+		dispatch: Dispatch,
+		reason: NonNullable<Dispatch["stopReason"]>,
+		note: string,
+	): Promise<void> {
+		if (dispatch.stopReason) return;
+		dispatch.stopReason = reason;
+		dispatch.stopNote = note;
+		dispatch.error = note;
+		dispatch.endedAt = nowIso();
+		runtime.stalled.delete(dispatch.id);
+		const worker = runtime.workers.get(dispatch.id);
+		if (worker && !worker.exited) {
+			await worker.abort().catch(() => undefined);
+			await worker.stop().catch(() => undefined);
+		}
+		persist();
+		if (lastCtx) notify(lastCtx, note, "warning");
+	}
+
+	/** Cost ceiling for one worker, checked on every event it emits. */
+	function checkWorkerBudget(dispatch: Dispatch): void {
+		const budget = dispatch.budgetUsd;
+		if (!budget || budget <= 0 || dispatch.stopReason) return;
+		if (dispatch.usage.cost <= budget) return;
+		void stopDispatch(
+			dispatch,
+			"budget",
+			`Cost budget exceeded for ${dispatch.id}: $${dispatch.usage.cost.toFixed(4)} > $${budget.toFixed(2)}.`,
+		);
+	}
+
+	/**
+	 * Wall-clock budget: unlike `timeoutMs` (a hard stop) this first asks the worker
+	 * to wrap up, then stops it after a grace period.
+	 */
+	function startBudgetTimer(dispatch: Dispatch): void {
+		const budgetMs = dispatch.budgetMs ?? runtime.config.budgetMsPerWorker;
+		if (!budgetMs || budgetMs <= 0) return;
+		clearBudgetTimers(dispatch.id);
+		const grace = Math.max(0, runtime.config.budgetGraceMs);
+		const wrap = setTimeout(() => {
+			const current = runtime.state.dispatches[dispatch.id];
+			const worker = runtime.workers.get(dispatch.id);
+			if (!current || !worker || worker.settled || current.stopReason) return;
+			current.stopNote = `Time budget reached (${Math.round(budgetMs / 1000)}s): asked to wrap up.`;
+			runtime.uiDirty = true;
+			void worker
+				.steer("Time budget reached. Stop starting new work, finish what you are doing, and reply with a short report now.")
+				.catch(() => undefined);
+			const hard = setTimeout(() => {
+				const latest = runtime.state.dispatches[dispatch.id];
+				if (latest && !isTerminalStatus(latest.status)) {
+					void stopDispatch(
+						latest,
+						"budget",
+						`Time budget exceeded for ${dispatch.id}: still running after ${Math.round((budgetMs + grace) / 1000)}s.`,
+					);
+				}
+			}, grace);
+			hard.unref?.();
+			runtime.budgetTimers.set(dispatch.id, [...(runtime.budgetTimers.get(dispatch.id) ?? []), hard]);
+		}, budgetMs);
+		wrap.unref?.();
+		runtime.budgetTimers.set(dispatch.id, [wrap]);
+	}
+
+	/** Once a run's cost ceiling is reached, stop its workers and refuse new ones. */
+	function checkRunBudget(run: Run): boolean {
+		const budget = run.budgetUsd ?? runtime.config.budgetUsdPerRun;
+		if (!budget || budget <= 0) return false;
+		const usage = totalUsage(runtime.state, run.id);
+		if (usage.cost <= budget) return false;
+		const note = `Run budget exhausted: $${usage.cost.toFixed(4)} > $${budget.toFixed(2)}.`;
+		if (run.budgetNote === note) return true;
+		run.budgetNote = note;
+		run.updatedAt = nowIso();
+		for (const dispatch of liveDispatches(runtime.state, run.id)) {
+			void stopDispatch(dispatch, "budget", note);
+		}
+		persist();
+		return true;
+	}
+
+	/** Flag (or stop) workers that have produced no events for `stallMs`. */
+	function startStallWatch(): void {
+		if (runtime.stallTimer) return;
+		runtime.stallTimer = setInterval(() => {
+			const stallMs = runtime.config.stallMs;
+			if (!stallMs || stallMs <= 0) return;
+			for (const dispatch of liveDispatches(runtime.state)) {
+				if (dispatch.status === "question" || dispatch.stalledAt) continue;
+				const last = Date.parse(dispatch.lastEventAt ?? dispatch.startedAt);
+				if (Number.isNaN(last)) continue;
+				const silent = Date.now() - last;
+				if (silent < stallMs) continue;
+
+				dispatch.stalledAt = nowIso();
+				runtime.stalled.add(dispatch.id);
+				runtime.uiDirty = true;
+				const message = `Worker ${dispatch.id} (${dispatch.agent}) has produced no events for ${Math.round(silent / 60000)}m${
+					dispatch.lastToolCall ? ` (last tool: ${dispatch.lastToolCall})` : ""
+				}.`;
+				if (runtime.config.stallAction === "abort") {
+					void stopDispatch(dispatch, "stall", `${message} Stopped by the stall watchdog.`);
+				} else {
+					persist();
+					if (lastCtx) notify(lastCtx, message, "warning");
+				}
+			}
+		}, 15_000);
+		runtime.stallTimer.unref?.();
+	}
+
 	/** Create a run and its tasks from a parsed template, wiring deps by title. */
 	function applyTemplate(template: RunTemplate, name?: string, goal?: string): { run: ReturnType<typeof createRun>; created: Task[] } {
 		const run = createRun(runtime.state, { name: name ?? template.name, goal: goal ?? template.goal });
@@ -574,6 +705,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		provider?: string;
 		thinking?: string;
 		tools?: string[];
+		budgetUsd?: number;
+		budgetMs?: number;
 	}): Promise<{ dispatch: Dispatch; worker: WorkerProcess }> {
 		const cwd = runtime.cwd;
 		const live = liveDispatches(runtime.state, activeRun(runtime.state)?.id);
@@ -584,6 +717,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		}
 
 		const run = runOf(runtime.state);
+		if (checkRunBudget(run)) {
+			throw new Error(`${run.budgetNote} Archive the run, raise budgetUsdPerRun, or start a new run.`);
+		}
 		let task: Task | undefined;
 		if (input.taskId) {
 			task = runtime.state.tasks[input.taskId];
@@ -643,6 +779,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			modelNote,
 			thinking,
 			tools,
+			budgetUsd: input.budgetUsd ?? (runtime.config.budgetUsdPerWorker || undefined),
+			budgetMs: input.budgetMs ?? (runtime.config.budgetMsPerWorker || undefined),
 			keepOpen: runtime.config.keepOpen,
 		});
 
@@ -686,7 +824,19 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					current.lastToolCall = event.toolName;
 				}
 				current.usage = { ...worker.usage };
+				current.lastEventAt = nowIso();
+				if (current.stalledAt) {
+					current.stalledAt = undefined;
+					runtime.stalled.delete(current.id);
+					if (runtime.config.notifyOnSettle) {
+						void pi.sendMessage({
+							content: `Worker ${current.id} (${current.agent}) is producing events again after a stall.`,
+							triggerTurn: false,
+						}).catch(() => undefined);
+					}
+				}
 				runtime.uiDirty = true;
+				checkWorkerBudget(current);
 			},
 			onSettled: () => void finalize(dispatch.id),
 			onExit: () => void finalize(dispatch.id),
@@ -698,6 +848,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		});
 
 		runtime.workers.set(dispatch.id, worker);
+		startBudgetTimer(dispatch);
 		try {
 			worker.start();
 		} catch (error) {
@@ -753,6 +904,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		if (runtime.finalized.has(dispatchId)) return;
 		runtime.finalized.add(dispatchId);
 
+		clearBudgetTimers(dispatchId);
+		runtime.stalled.delete(dispatchId);
 		const text = await worker.lastText();
 		dispatch.usage = { ...worker.usage };
 		dispatch.summary = text ? redact(text) : undefined;
@@ -762,7 +915,12 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		dispatch.signal = worker.exitSignal;
 		dispatch.aborted = worker.aborted;
 
-		if (dispatch.status === "timeout") {
+		if (dispatch.stopReason === "budget" || dispatch.stopReason === "stall") {
+			dispatch.status = "failed";
+			dispatch.error ??= dispatch.stopNote;
+		} else if (dispatch.stopReason === "user") {
+			dispatch.status = "stopped";
+		} else if (dispatch.status === "timeout") {
 			// keep timeout
 		} else if (worker.settled) {
 			dispatch.status = worker.aborted ? "stopped" : "settled";
@@ -845,6 +1003,12 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			timeoutMs: Type.Optional(Type.Number()),
 			tailLines: Type.Optional(Type.Number()),
 			keep: Type.Optional(Type.Number({ description: "archive: how many of the newest runs to keep (default 5)." })),
+			budgetUsd: Type.Optional(
+				Type.Number({ description: "Cost ceiling in USD for this worker (worker_start) or run (run_create)." }),
+			),
+			budgetMs: Type.Optional(
+				Type.Number({ description: "Wall-clock budget in ms for this worker: wrap up, then stop after a grace period." }),
+			),
 			template: Type.Optional(
 				Type.String({ description: "run_create: build the run and its tasks from .pi/orchestra/templates/<name>.md." }),
 			),
@@ -901,9 +1065,16 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						];
 						return textResult(lines.join("\n"), { runId: run.id, tasks: created.map((task) => task.id) });
 					}
-					const run = createRun(runtime.state, { name: params.name, goal: params.goal });
+					const run = createRun(runtime.state, {
+						name: params.name,
+						goal: params.goal,
+						budgetUsd: params.budgetUsd,
+					});
 					persist();
-					return textResult(`Created run ${run.id} "${run.name}".`, { runId: run.id });
+					return textResult(
+						`Created run ${run.id} "${run.name}"${run.budgetUsd ? ` (budget $${run.budgetUsd})` : ""}.`,
+						{ runId: run.id },
+					);
 				}
 
 				case "run_list": {
@@ -991,6 +1162,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						provider: params.provider,
 						thinking: params.thinking,
 						tools: params.tools,
+						budgetUsd: params.budgetUsd,
+						budgetMs: params.budgetMs,
 					});
 					return textResult(
 						`${dispatchGlyph(dispatch)} Started ${dispatch.agent} worker ${dispatch.id} (pid ${dispatch.pid ?? "?"}) model=${formatModel(dispatch)}.${dispatch.modelNote ? `\nNote: ${dispatch.modelNote}` : ""} End your turn or use orchestra_wait; you will be woken when it settles.`,
@@ -1019,7 +1192,10 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						`pid: ${dispatch.pid ?? "?"} · started ${dispatch.startedAt}${dispatch.endedAt ? ` · ended ${dispatch.endedAt}` : ""}`,
 						`usage: ${dispatch.usage.turns} turns · ${dispatch.usage.toolCalls} tools · ↑${formatTokens(
 							dispatch.usage.input,
-						)} ↓${formatTokens(dispatch.usage.output)} · ${formatCost(dispatch.usage.cost)}`,
+						)} ↓${formatTokens(dispatch.usage.output)} · ${formatCost(dispatch.usage.cost)}${
+							dispatch.budgetUsd ? ` · budget $${dispatch.budgetUsd}` : ""
+						}${dispatch.budgetMs ? ` · ${Math.round(dispatch.budgetMs / 1000)}s` : ""}`,
+						`activity: last event ${dispatch.lastEventAt ?? "?"}${dispatch.stalledAt ? ` · ⚠ stalled since ${dispatch.stalledAt}` : ""}`,
 						dispatch.error ? `error: ${dispatch.error}` : "",
 						"",
 						"## Spec",
@@ -1047,6 +1223,8 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					const dispatch = requireDispatch(params.dispatch);
 					const worker = runtime.workers.get(dispatch.id);
 					dispatch.status = "stopped";
+					dispatch.stopReason ??= "user";
+					dispatch.stopNote ??= "Stopped by the coordinator.";
 					dispatch.endedAt = nowIso();
 					if (worker) {
 						await worker.abort().catch(() => undefined);

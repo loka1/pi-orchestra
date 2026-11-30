@@ -25,6 +25,10 @@ export interface Run {
 	name: string;
 	goal?: string;
 	status: RunStatus;
+	/** Cost ceiling for the whole run; new workers are refused once it is reached. */
+	budgetUsd?: number;
+	/** Set when the run hit its budget or was stopped as a whole. */
+	budgetNote?: string;
 	createdAt: string;
 	updatedAt: string;
 }
@@ -70,6 +74,18 @@ export interface Dispatch {
 	aborted?: boolean;
 	usage: DispatchUsage;
 	lastToolCall?: string;
+	/** Last time the worker produced any event; drives the stall watchdog. */
+	lastEventAt?: string;
+	/** Set while the worker has been silent for longer than `stallMs`. */
+	stalledAt?: string;
+	/** Cost ceiling for this dispatch. */
+	budgetUsd?: number;
+	/** Wall-clock ceiling that first asks the worker to wrap up, then stops it. */
+	budgetMs?: number;
+	/** Why the coordinator stopped it, as opposed to the worker finishing. */
+	stopReason?: "budget" | "stall" | "user" | "timeout";
+	/** Human-readable explanation of the stop/budget event. */
+	stopNote?: string;
 }
 
 export interface DispatchUsage {

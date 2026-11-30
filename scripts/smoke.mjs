@@ -575,6 +575,54 @@ await test("templates parse into a run and ordered tasks", () => {
 	rmSync(home, { recursive: true, force: true });
 });
 
+await test("stalled workers are visible and budget keys load", () => {
+	const state = loadState(root);
+	const run = createRun(state, { name: "budgeted", budgetUsd: 0.5 });
+	const task = createTask(state, { runId: run.id, title: "long quiet task" });
+	const dispatch = createDispatch(state, {
+		runId: run.id,
+		taskId: task.id,
+		agent: "worker",
+		spec: "x",
+		keepOpen: false,
+		budgetUsd: 0.25,
+		budgetMs: 60_000,
+	});
+	state.dispatches[dispatch.id].status = "running";
+	state.dispatches[dispatch.id].stalledAt = new Date(Date.now() - 120_000).toISOString();
+
+	const rows = widgetRows(state, run, { maxLines: 4, showSettled: true });
+	assert.ok(rows.some((line) => line.startsWith("⚠") && /stalled/.test(line)), `stall glyph: ${rows.join(" | ")}`);
+	assert.match(rows.at(-1), /stalled/);
+	assert.match(statusLine(state, run), /1 stalled/);
+	assert.equal(state.dispatches[dispatch.id].budgetUsd, 0.25);
+	assert.equal(run.budgetUsd, 0.5);
+
+	// Config defaults and overrides for the new knobs.
+	const dir = mkdtempSync(join(tmpdir(), "orchestra-budget-"));
+	mkdirSync(join(dir, ".pi"), { recursive: true });
+	writeFileSync(
+		join(dir, ".pi", "orchestra.json"),
+		JSON.stringify({ budgetUsdPerWorker: 1.5, budgetUsdPerRun: 8, budgetMsPerWorker: 300000, stallMs: 0, stallAction: "abort" }),
+	);
+	const home = mkdtempSync(join(tmpdir(), "orchestra-budget-home-"));
+	const previousHome = process.env.HOME;
+	process.env.HOME = home;
+	try {
+		const { config } = loadConfig(dir);
+		assert.equal(config.budgetUsdPerWorker, 1.5);
+		assert.equal(config.budgetUsdPerRun, 8);
+		assert.equal(config.budgetMsPerWorker, 300000);
+		assert.equal(config.stallMs, 0);
+		assert.equal(config.stallAction, "abort");
+		assert.equal(config.budgetGraceMs, DEFAULT_CONFIG.budgetGraceMs);
+	} finally {
+		process.env.HOME = previousHome;
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
 await test("worker invocation resolves to a runnable command", () => {
 	const invocation = getPiInvocation(["--mode", "rpc", "--no-session"]);
 	assert.ok(invocation.command.length > 0);

@@ -103,13 +103,17 @@ export function runOf(state: OrchestraState): Run {
 	return run;
 }
 
-export function createRun(state: OrchestraState, input: { name?: string; goal?: string }): Run {
+export function createRun(
+	state: OrchestraState,
+	input: { name?: string; goal?: string; budgetUsd?: number },
+): Run {
 	const now = nowIso();
 	const seq = ++state.seq;
 	const run: Run = {
 		id: newId("run"),
 		name: input.name?.trim() || `run-${seq}`,
 		goal: input.goal,
+		budgetUsd: input.budgetUsd,
 		status: "active",
 		createdAt: now,
 		updatedAt: now,
@@ -152,6 +156,8 @@ export function createDispatch(
 		modelNote?: string;
 		thinking?: string;
 		tools?: string[];
+		budgetUsd?: number;
+		budgetMs?: number;
 		keepOpen: boolean;
 	},
 ): Dispatch {
@@ -165,6 +171,9 @@ export function createDispatch(
 		model: input.model,
 		provider: input.provider,
 		modelNote: input.modelNote,
+		budgetUsd: input.budgetUsd,
+		budgetMs: input.budgetMs,
+		lastEventAt: nowIso(),
 		thinking: input.thinking,
 		tools: input.tools,
 		keepOpen: input.keepOpen,
