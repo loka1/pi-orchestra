@@ -296,7 +296,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		runtime.pollTimer = setInterval(() => void pollMail(), 1000);
 		runtime.pollTimer.unref?.();
 		runtime.uiTimer = setInterval(() => {
-			if (!runtime.uiDirty && !runtime.watchId) return;
+			if (!runtime.uiDirty && !runtime.watchId && !runtime.browseRepaint) return;
 			runtime.uiDirty = false;
 			refreshUI(lastCtx);
 		}, 500);
@@ -1687,7 +1687,10 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		return tasksTable(runtime.state, undefined, { filter, limit: 40 });
 	}
 
-	function detailLines(item: { id: string; kind: string; title: string; status: string; taskId?: string; dispatchId?: string; meta: string }): string[] {
+	function detailLines(
+		item: { id: string; kind: string; title: string; status: string; taskId?: string; dispatchId?: string; meta: string },
+		transcriptLimit = 60,
+	): string[] {
 		const lines: string[] = [];
 		if (item.kind === "task") {
 			const task = runtime.state.tasks[item.id];
@@ -1714,8 +1717,12 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			);
 			if (dispatch.error) lines.push(`error: ${dispatch.error}`);
 			if (dispatch.summary) lines.push("", "## Report", dispatch.summary);
-			const entries = readTranscript(logPath(dispatch.id), 60);
-			lines.push("", "## Transcript", transcriptText(entries) || "(no events yet)");
+			const entries = readTranscript(logPath(dispatch.id), transcriptLimit);
+			lines.push(
+				"",
+				`## Transcript${transcriptLimit > 200 ? " (full log)" : ""}`,
+				transcriptText(entries) || "(no events yet)",
+			);
 		} else if (item.kind === "run") {
 			const run = runtime.state.runs[item.id];
 			if (run) lines.push(...runSummary(runtime.state, run).split("\n"));
@@ -1725,9 +1732,14 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		return lines;
 	}
 
-	async function showDetail(ctx: ExtensionContext, item: Parameters<typeof detailLines>[0]): Promise<void> {
+	async function showDetail(
+		ctx: ExtensionContext,
+		item: Parameters<typeof detailLines>[0],
+		options: { transcriptLimit?: number } = {},
+	): Promise<void> {
+		const transcriptLimit = options.transcriptLimit ?? 60;
 		if (ctx.mode !== "tui") {
-			notify(ctx, detailLines(item).join("\n"));
+			notify(ctx, detailLines(item, transcriptLimit).join("\n"));
 			return;
 		}
 		await ctx.ui.custom<void>((tui, theme, keybindings, done) =>
@@ -1738,7 +1750,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				() => done(undefined),
 				{
 					title: detailTitle(item as never),
-					lines: () => detailLines(item),
+					lines: () => detailLines(item, transcriptLimit),
+					// The full-log pager opens at the tail and follows; a normal detail starts at the top.
+					follow: transcriptLimit > 200,
 					onMount: (repaint) => {
 						runtime.browseRepaint = repaint;
 					},
@@ -1789,6 +1803,11 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			if (result.kind === "open") {
 				session.selectedId = result.item.id;
 				await showDetail(ctx, result.item);
+				continue;
+			}
+			if (result.kind === "log") {
+				session.selectedId = result.item.id;
+				await showDetail(ctx, result.item, { transcriptLimit: 5000 });
 				continue;
 			}
 

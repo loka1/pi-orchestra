@@ -17,6 +17,7 @@ export type BrowseResult =
 	| { kind: "message"; item: BrowseItem }
 	| { kind: "stop"; item: BrowseItem }
 	| { kind: "follow"; item: BrowseItem }
+	| { kind: "log"; item: BrowseItem }
 	| { kind: "useRun"; item: BrowseItem };
 
 export interface BrowseSession {
@@ -126,7 +127,7 @@ export function createBrowseComponent(
 	function footer(): string {
 		const keys = searching
 			? "type to filter · enter keep · esc clear"
-			: "↑↓ move · enter open · tab scope · m message · x stop · f follow · o use run · q quit";
+			: "↑↓ move · enter open · d log · tab scope · m message · x stop · f follow · o use run · q quit";
 		return theme.fg("dim", keys);
 	}
 
@@ -224,6 +225,9 @@ export function createBrowseComponent(
 			case "f":
 				if (item) done({ kind: "follow", item });
 				return;
+			case "d":
+				if (item) done({ kind: "log", item });
+				return;
 			case "o":
 				if (item) done({ kind: "useRun", item });
 				return;
@@ -258,6 +262,8 @@ export function createBrowseComponent(
 export interface DetailOptions {
 	title: string;
 	lines: () => string[];
+	/** Start at the tail and keep following (used for the live log pager). */
+	follow?: boolean;
 	onMount?: (repaint: () => void) => void;
 }
 
@@ -269,6 +275,7 @@ export function createDetailComponent(
 	options: DetailOptions,
 ) {
 	let offset = 0;
+	let following = options.follow ?? false;
 	let cachedWidth = -1;
 	let cachedLines: string[] | undefined;
 
@@ -289,17 +296,20 @@ export function createDetailComponent(
 			if (cachedLines && cachedWidth === width) return cachedLines;
 			const all = options.lines();
 			const size = windowSize();
+			if (following) offset = Math.max(0, all.length - size);
 			offset = Math.max(0, Math.min(offset, Math.max(0, all.length - size)));
 			const view = all.slice(offset, offset + size);
-			const scroll =
-				all.length > size ? theme.fg("dim", ` ${offset + 1}-${offset + view.length}/${all.length}`) : "";
+			const scrollParts: string[] = [];
+			if (all.length > size) scrollParts.push(` ${offset + 1}-${offset + view.length}/${all.length}`);
+			scrollParts.push(following ? "follow: on" : "follow: off");
+			const scroll = theme.fg("dim", scrollParts.join(" · "));
 			const lines = [
 				truncateToWidth(theme.bold(options.title), width),
 				scroll,
 				"",
 				...view.map((line) => truncateToWidth(line, width)),
 				"",
-				theme.fg("dim", "↑↓ scroll · pgup/pgdn page · esc back · q back"),
+				theme.fg("dim", "↑↓ scroll · pgup/pgdn page · f follow · esc back · q back"),
 			];
 			cachedWidth = width;
 			cachedLines = lines;
@@ -311,12 +321,34 @@ export function createDetailComponent(
 				return;
 			}
 			const size = windowSize();
-			if (keybindings.matches(data, "tui.select.up") || data === "k") offset -= 1;
-			else if (keybindings.matches(data, "tui.select.down") || data === "j") offset += 1;
-			else if (keybindings.matches(data, "tui.select.pageUp")) offset -= size;
+			if (data === "f") {
+				// Follow the tail (live) or freeze the view where it is.
+				following = !following;
+				if (following) offset = Number.MAX_SAFE_INTEGER;
+				repaintSoon();
+				return;
+			}
+			if (keybindings.matches(data, "tui.select.up") || data === "k") {
+				following = false;
+				offset -= 1;
+			}
+			else if (keybindings.matches(data, "tui.select.down") || data === "j") {
+				following = false;
+				offset += 1;
+			}
+			else if (keybindings.matches(data, "tui.select.pageUp")) {
+				following = false;
+				offset -= size;
+			}
 			else if (keybindings.matches(data, "tui.select.pageDown") || data === " ") offset += size;
-			else if (matchesKey(data, Key.home)) offset = 0;
-			else if (matchesKey(data, Key.end)) offset = Number.MAX_SAFE_INTEGER;
+			else if (matchesKey(data, Key.home)) {
+				following = false;
+				offset = 0;
+			}
+			else if (matchesKey(data, Key.end)) {
+				following = true;
+				offset = Number.MAX_SAFE_INTEGER;
+			}
 			else return;
 			repaintSoon();
 		},
