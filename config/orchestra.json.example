@@ -15,6 +15,9 @@
   "budgetGraceMs": 60000,
   "stallMs": 600000,
   "stallAction": "notify",
+  "budgetAction": "ask",
+  "retries": 2,
+  "retryBackoffMs": 5000,
   "agents": {
     "reviewer": {
       "provider": "commandcode",

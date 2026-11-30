@@ -33,7 +33,7 @@ import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, act
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
 import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
 import { metricsJsonl, metricsTable, runMetrics, runReport } from "./lib/metrics.ts";
-import { diffReport, gitDiff, gitHead } from "./lib/git.ts";
+import { diffReport, gitDiff, gitHead, statText } from "./lib/git.ts";
 import { planRetry } from "./lib/retry.ts";
 import {
 	browseItems,
@@ -646,7 +646,6 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		void stopDispatch(
 			dispatch,
 			"budget",
-	"report",
 			`Cost budget exceeded for ${dispatch.id}: $${dispatch.usage.cost.toFixed(4)} > $${budget.toFixed(2)}.`,
 		);
 	}
@@ -675,7 +674,6 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					void stopDispatch(
 						latest,
 						"budget",
-	"report",
 						`Time budget exceeded for ${dispatch.id}: still running after ${Math.round((budgetMs + grace) / 1000)}s.`,
 					);
 				}
@@ -1629,7 +1627,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					for (const dispatch of listDispatches(runtime.state, run.id)) {
 						if (!dispatch.baseCommit) continue;
 						const summary = gitDiff(ctx.cwd, dispatch.baseCommit, { maxLines: 0 });
-						if (summary && summary.files.length > 0) changes[dispatch.id] = summary.stat;
+						if (summary && summary.files.length > 0) changes[dispatch.id] = statText(summary);
 					}
 					const text = runReport(runtime.state, metrics, { changes });
 					if (params.format === "md" || params.format === undefined) {
@@ -2477,7 +2475,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					for (const dispatch of listDispatches(runtime.state, run.id)) {
 						if (!dispatch.baseCommit) continue;
 						const summary = gitDiff(ctx.cwd, dispatch.baseCommit, { maxLines: 0 });
-						if (summary && summary.files.length > 0) changes[dispatch.id] = summary.stat;
+						if (summary && summary.files.length > 0) changes[dispatch.id] = statText(summary);
 					}
 					const text = runReport(runtime.state, metrics, { changes });
 					const paths = storePaths(runtime.root);

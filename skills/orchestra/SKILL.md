@@ -34,7 +34,12 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
 - Budget your run rather than discovering the bill: `run_create budgetUsd=…`, `worker_start budgetUsd=/budgetMs=` for the expensive ones. A `⏱` timeout is a kill; `budgetMs` is a wrap-up request first.
 - One decision for many workers: `orchestra_send dispatch="*"` instead of repeating the message.
 - When a worker ends silently for minutes, `worker_show` shows its last event; `⚠ stalled` in the widget means it produced nothing, which usually means a blocking command — steer it or stop it.
-- Use `action=search filter=…` to find what a worker actually did instead of re-reading whole transcripts; `action=metrics` / `action=export` when the user asks what a run cost.
+- Use `action=search filter=…` to find what a worker actually did instead of re-reading whole transcripts; `action=metrics` / `action=export` / `action=report` when the user asks what a run cost or wants something to paste into a PR.
+- `action=diff dispatch=<id>` is the fastest way to check an implementer before accepting its report: it shows the base commit, stat, untracked files and the patch.
+- Lists and the browser accept field filters (`status:failed`, `agent:reviewer`, `cost:>0.1`, `turns:>=8`), so `task_list filter="status:blocked"` beats reading everything.
+- Set `retries` on a task that is expected to be flaky instead of retrying by hand; the repair keeps the failure in its brief. Never set `retries` on something that fails for a real reason — fix the cause first.
+- With `budgetAction: "ask"` the run pauses at the ceiling rather than dying: raise it with `action=budget budgetUsd=<n>` once the user agrees.
+- A dependency loop is refused with the path; if a run shows `⊘ blocked` with `dependency cycle: …`, fix it with `task_update deps=` rather than recreating tasks.
 - Do not mark a reported failure as done. `task_update status=failed` and report the blocker.
 - If a worker asks something only the user can answer, ask the user first; answer the worker only once you know.
 
@@ -59,6 +64,9 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
   "budgetMsPerWorker": 1200000,
   "stallMs": 600000,
   "stallAction": "notify",
+  "budgetAction": "stop",
+  "retries": 0,
+  "retryBackoffMs": 2000,
   "agents": { "reviewer": { "provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": "read,grep,ls,bash" } }
 }
 ```

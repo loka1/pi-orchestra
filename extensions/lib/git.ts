@@ -75,6 +75,15 @@ export function gitDiff(cwd: string, base: string | undefined, options: { maxLin
 	};
 }
 
+/** Compact change summary: tracked stats plus a list of untracked files. */
+export function statText(summary: DiffSummary | undefined): string {
+	if (!summary) return "(no diff available)";
+	const parts: string[] = [];
+	if (summary.stat) parts.push(summary.stat);
+	if (summary.untracked.length > 0) parts.push(`untracked: ${summary.untracked.join(", ")}`);
+	return parts.join("\n") || "(no changes)";
+}
+
 /** Text form for the tool and the browser pager. */
 export function diffReport(summary: DiffSummary | undefined, header: string): string {
 	if (!summary) return `${header}\n(no diff available: not a git repository, or the recorded base commit is gone)`;
@@ -83,9 +92,8 @@ export function diffReport(summary: DiffSummary | undefined, header: string): st
 		lines.push("", "No changed files.");
 		return lines.join("\n");
 	}
-	lines.push("", summary.stat || `${summary.files.length} file(s) changed`);
-	if (summary.untracked.length > 0) lines.push(`untracked: ${summary.untracked.join(", ")}`);
-	lines.push("", summary.diff);
+	lines.push("", statText(summary));
+	lines.push("", summary.diff || "(no tracked changes to show; untracked files are listed above)");
 	if (summary.clipNote) lines.push(summary.clipNote);
 	return lines.join("\n");
 }

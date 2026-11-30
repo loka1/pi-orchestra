@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
+The review-and-recovery release: a run can now be inspected, repaired and
+cleaned up without leaving the session.
+
+### Added
+
+- **Diff review.** Every dispatch records the git commit it started from;
+  `action=diff dispatch=<id>` and `D` in the browser show the base, stat,
+  untracked files and patch of what that worker changed.
+- **Markdown run report.** `action=report` (and `/orchestra report`) writes
+  `exports/<runId>.md`: goal, task table, each report, failures with errors,
+  diff stats, cost totals and the regression line.
+- **Cost regression.** Runs keep the template they came from, and metrics/report
+  compare against the previous run of the same template or name: cost, turns,
+  tool calls and wall time deltas.
+- **Automatic retries.** `retries`/`retryBackoffMs` (config and `worker_start`)
+  queue a repair dispatch on failure with exponential backoff, attempt tracking
+  and no retry for deliberate stops, resumed sessions or exhausted budgets.
+- **Orphan recovery.** A coordinator restart probes the pid: live processes
+  become `⚡ orphaned` (stoppable with `worker_stop` via SIGTERM, resumable) and
+  only dead ones are `lost`.
+- **Budget pause.** `budgetAction: "ask"` pauses a run at its ceiling instead of
+  killing workers; `action=budget budgetUsd=<n>` raises it and resumes.
+- **Retention.** `action=prune days=<n> dryRun=<bool>` deletes archived runs and
+  orphaned logs/prompts/mail/exports by age, never touching live state.
+- **Structured filters.** `status:`, `agent:`, `kind:`, `run:`, `id:`, `task:`,
+  `model:`, `cost:` and `turns:` terms with comparisons, shared by the browser
+  search, `task_list`/`worker_list` and `/orchestra find`.
+
+### Changed
+
+- `task_create`/`task_update` validate dependencies: unknown ids, self-deps and
+  cycles are refused with the path, and a cycle already on disk is shown as
+  `⊘ blocked · dependency cycle: A -> C -> B -> A` until fixed.
+- `task_update` can now replace `deps` as well as set a status.
+
 ## [0.3.0] - 2026-11-30
 
 The toolbox release: a run can now be bounded, repaired, searched and audited

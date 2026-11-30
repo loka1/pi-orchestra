@@ -29,6 +29,9 @@ file is ignored as a whole, so a typo never stops pi from starting.
   "budgetGraceMs": 60000,
   "stallMs": 600000,
   "stallAction": "notify",
+  "budgetAction": "stop",
+  "retries": 0,
+  "retryBackoffMs": 2000,
   "agents": {
     "reviewer": { "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": ["read", "grep", "ls"] }
   }
@@ -51,6 +54,9 @@ file is ignored as a whole, so a typo never stops pi from starting.
 | `budgetGraceMs` | `60000` | Time between the wrap-up request and the hard stop. |
 | `stallMs` | `600000` | No-event interval that marks a worker `stalled` (0 = off). Distinct from `timeoutMs`. |
 | `stallAction` | `"notify"` | `"abort"` stops a stalled worker instead of only reporting it. |
+| `budgetAction` | `"stop"` | `"ask"` pauses the run at its ceiling instead of killing workers; `action=budget` raises it. |
+| `retries` | `0` | Extra attempts after a failed worker, each with the previous failure in its brief. |
+| `retryBackoffMs` | `2000` | First retry delay; doubles per attempt, capped at 5 minutes. |
 | `workerCommand` | *(auto)* | Explicit pi executable for workers. Auto-detection uses the running runtime, then `pi`. |
 | `widgetMaxLines` | `8` | Rows in the always-on widget before `+N more · /orchestra browse` (the hint row is extra). |
 | `widgetShowSettled` | `false` | Show settled/done rows in the widget instead of collapsing them into a counter. |

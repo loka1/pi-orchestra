@@ -65,7 +65,7 @@ import {
 	resolveExtensions,
 	resolveModelChoice,
 } from "../extensions/lib/providers.ts";
-import { diffReport, gitDiff, gitHead, isCommit } from "../extensions/lib/git.ts";
+import { diffReport, gitDiff, gitHead, isCommit, statText } from "../extensions/lib/git.ts";
 import { planRetry } from "../extensions/lib/retry.ts";
 import {
 	metricsJsonl,
@@ -758,6 +758,10 @@ await test("git diff shows what a worker changed since its base commit", () => {
 		const clipped = gitDiff(dir, base, { maxLines: 1 });
 		assert.ok(clipped?.clipNote, "clipping is reported");
 		assert.match(diffReport(undefined, "dispatch y"), /no diff available/);
+		// An untracked-only change still produces a summary.
+		run(["checkout", "-q", "--", "a.txt"]);
+		assert.equal(gitDiff(dir, base)?.stat ?? "", "", "nothing tracked changed");
+		assert.equal(statText(gitDiff(dir, base)), "untracked: b.txt");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
