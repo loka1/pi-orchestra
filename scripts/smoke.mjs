@@ -9,7 +9,7 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -24,6 +24,7 @@ import {
 	newId,
 	assertNoCycle,
 	cyclicTasks,
+	pruneStore,
 	findDependencyCycle,
 	refreshTaskReadiness,
 	saveState,
@@ -31,6 +32,7 @@ import {
 	storePaths,
 } from "../extensions/lib/state.ts";
 import { matchesItem, parseFilter } from "../extensions/lib/format.ts";
+import { emptyState } from "../extensions/lib/types.ts";
 import { pendingQuestions, postQuestion, readAnswer, waitForAnswer, writeAnswer } from "../extensions/lib/mail.ts";
 import { readTranscript, renderLogLine, searchLogs, searchTranscript, transcriptText } from "../extensions/lib/log.ts";
 import { redact, redactRecord } from "../extensions/lib/redact.ts";
@@ -579,6 +581,50 @@ await test("templates parse into a run and ordered tasks", () => {
 	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
 	assert.equal(findTemplate(cwd, "missing"), undefined);
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("prune removes old archived runs and orphans only", () => {
+	const dir = mkdtempSync(join(tmpdir(), "orchestra-prune-"));
+	const state = emptyState();
+	const run = createRun(state, { name: "pruned" });
+	const task = createTask(state, { runId: run.id, title: "old" });
+	const dispatch = createDispatch(state, { runId: run.id, taskId: task.id, agent: "worker", spec: "x", keepOpen: false });
+	const paths = storePaths(dir);
+	for (const sub of ["logs", "prompts", "mail", "exports", "archive"]) {
+		mkdirSync(join(paths.root, sub), { recursive: true });
+	}
+
+	const old = (file) => {
+		writeFileSync(file, "x".repeat(100));
+		const past = new Date(Date.now() - 90 * 86_400_000);
+		utimesSync(file, past, past);
+	};
+	// live data stays even when it is old
+	old(join(paths.logsDir, `${dispatch.id}.jsonl`));
+	// orphans and archived runs are candidates
+	old(join(paths.logsDir, "dispatch_gone.jsonl"));
+	old(join(paths.exportsDir, "run_gone.jsonl"));
+	mkdirSync(join(paths.archiveDir, "run_old"), { recursive: true });
+	old(join(paths.archiveDir, "run_old", "run.json"));
+	// a fresh orphan is kept
+	writeFileSync(join(paths.logsDir, "dispatch_fresh.jsonl"), "x");
+
+	const preview = pruneStore(dir, state, { days: 30, dryRun: true });
+	assert.equal(preview.files.length, 3, `expected log+export+archive, got ${preview.files.join(",")}`);
+	assert.ok(preview.bytes >= 300);
+	assert.ok(existsSync(join(paths.logsDir, "dispatch_gone.jsonl")), "dry run deleted nothing");
+
+	const result = pruneStore(dir, state, { days: 30 });
+	assert.equal(result.files.length, 3);
+	assert.deepEqual(result.runs, ["run_old"]);
+	assert.ok(!existsSync(join(paths.logsDir, "dispatch_gone.jsonl")));
+	assert.ok(!existsSync(join(paths.archiveDir, "run_old")));
+	assert.ok(existsSync(join(paths.logsDir, `${dispatch.id}.jsonl`)), "live dispatch log kept");
+	assert.ok(existsSync(join(paths.logsDir, "dispatch_fresh.jsonl")), "recent orphan kept");
+	assert.equal(pruneStore(dir, state, { days: 30 }).files.length, 0, "nothing left to prune");
+	assert.ok(existsSync(join(paths.logsDir, "dispatch_fresh.jsonl")));
+
+	rmSync(dir, { recursive: true, force: true });
 });
 
 await test("structured filters combine fields and free text", () => {

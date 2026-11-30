@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 
 import { type AgentScope, discoverAgents, findAgent } from "./lib/agents.ts";
 import { type OrchestraConfig, DEFAULT_CONFIG, loadConfig, resolveStateDir } from "./lib/config.ts";
-import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, activeRun, archiveRuns, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, newId,
+import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, activeRun, archiveRuns, pruneStore, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, newId,
 	setTaskDeps, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
 import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
@@ -92,6 +92,7 @@ const COORDINATOR_ACTIONS = [
 	"search",
 	"metrics",
 	"export",
+	"prune",
 	"reset",
 ] as const;
 
@@ -1125,6 +1126,10 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			format: Type.Optional(
 				StringEnum(["jsonl", "json"] as const, { description: "export: file format (default jsonl)." }),
 			),
+			days: Type.Optional(
+				Type.Number({ description: "prune: delete archived runs and orphaned files older than this many days (default 30)." }),
+			),
+			dryRun: Type.Optional(Type.Boolean({ description: "prune: report what would be deleted without deleting." })),
 			budgetUsd: Type.Optional(
 				Type.Number({ description: "Cost ceiling in USD for this worker (worker_start) or run (run_create)." }),
 			),
@@ -1494,6 +1499,24 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						cost: metrics.totals.cost,
 						turns: metrics.totals.turns,
 					});
+				}
+
+				case "prune": {
+					const result = pruneStore(runtime.root, runtime.state, {
+						days: params.days,
+						dryRun: params.dryRun,
+					});
+					const kb = Math.round(result.bytes / 1024);
+					const verb = result.dryRun ? "Would remove" : "Removed";
+					if (result.files.length === 0) {
+						return textResult(`Nothing older than ${result.days} days to prune.`, { days: result.days });
+					}
+					return textResult(
+						`${verb} ${result.files.length} item(s) (~${kb} KB) older than ${result.days} days${
+							result.runs.length ? `, including ${result.runs.length} archived run(s)` : ""
+						}.${result.dryRun ? " Dry run: nothing was deleted." : ""}`,
+						{ ...result, dryRun: Boolean(params.dryRun) },
+					);
 				}
 
 				case "export": {
@@ -2244,6 +2267,21 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					);
 					return;
 				}
+				case "prune": {
+					const dryRun = /--dry-run|dry/.test(arg);
+					const days = Number(arg.replace(/--\S+/g, "").trim() || 30);
+					const result = pruneStore(runtime.root, runtime.state, {
+						days: Number.isFinite(days) ? days : 30,
+						dryRun,
+					});
+					notify(
+						ctx,
+						result.files.length === 0
+							? `Nothing older than ${result.days} days.`
+							: `${dryRun ? "Would remove" : "Removed"} ${result.files.length} item(s) (~${Math.round(result.bytes / 1024)} KB) older than ${result.days} days.`,
+					);
+					return;
+				}
 				case "archive": {
 					const keep = Number(arg.trim() || 5);
 					const result = archiveRuns(runtime.root, runtime.state, { keep: Number.isFinite(keep) ? keep : 5 });
@@ -2277,7 +2315,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				default:
 					notify(
 						ctx,
-						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|resume <id> [msg]|retry <id> [note]|broadcast <msg>|metrics|export [json]|questions|config]",
+						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|grep <text>|templates|template <name>|resume <id> [msg]|retry <id> [note]|broadcast <msg>|metrics|export [json]|prune [days]|questions|config]",
 						"error",
 					);
 			}
