@@ -6,6 +6,10 @@
 
 A [pi](https://github.com/earendil-works/pi-mono) extension that **lets one pi session orchestrate other pi sessions** — runs, tasks, worker dispatches, wake-ups, questions and gates — with **no external runtime, no daemon and no socket**. Every worker is a real `pi` process with its own context window, tools and model.
 
+<img src="assets/preview.png" alt="pi-orchestra: the worker widget above the editor and the /orchestra browse list" width="100%">
+
+*The always-on widget stays small; `/orchestra browse` is where you search, tail a transcript, stop or retry a worker — and now mark several at once.*
+
 ```
 you (coordinator)                    worker (pi --mode rpc)
    │  orchestra action=worker_start  ─────────────►  fresh session, own context
