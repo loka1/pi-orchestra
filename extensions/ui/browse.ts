@@ -139,7 +139,7 @@ export function createBrowseComponent(
 	function footer(): string {
 		const keys = searching
 			? "type to filter · enter keep · esc clear"
-			: `↑↓ move · ⏎ open · space mark${marked.size ? `(${marked.size})` : ""} · x stop · r retry · c copy · d log · m msg · s/t sort · f follow · tab scope · q quit`;
+			: `↑↓ · ⏎ · space mark${marked.size ? `(${marked.size})` : ""} · x stop · r retry · c copy · d log · m msg · s/t sort · tab · q quit`;
 		return theme.fg("dim", keys);
 	}
 
