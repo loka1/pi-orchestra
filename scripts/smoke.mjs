@@ -9,12 +9,13 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
 	activeRun,
+	archiveRuns,
 	createDispatch,
 	createRun,
 	createTask,
@@ -439,6 +440,50 @@ await test("credentials are redacted before they reach logs or reports", () => {
 		message: { role: "assistant", content: [{ type: "text", text: "token=ghp_0123456789abcdefghij" }] },
 	});
 	assert.match(transcriptText([renderLogLine(line)]), /REDACTED/);
+});
+
+await test("archiving keeps recent runs live and moves the rest aside", () => {
+	const dir = mkdtempSync(join(tmpdir(), "orchestra-archive-"));
+	const paths = ensureStore(dir);
+	const state = loadState(dir);
+
+	const runs = ["old-1", "old-2", "new-1"].map((name, index) => {
+		const run = createRun(state, { name });
+		run.createdAt = `2026-01-0${index + 1}T00:00:00.000Z`;
+		state.activeRunId = run.id;
+		const task = createTask(state, { runId: run.id, title: `${name} task` });
+		const dispatch = createDispatch(state, {
+			runId: run.id,
+			taskId: task.id,
+			agent: "worker",
+			spec: "x",
+			keepOpen: false,
+		});
+		writeFileSync(join(paths.logsDir, `${dispatch.id}.jsonl`), "{}\n");
+		return run;
+	});
+
+	const result = archiveRuns(dir, state, { keep: 1 });
+	assert.equal(result.archived.length, 2, "two older runs archived");
+	assert.deepEqual(result.kept, [runs[2].id]);
+	assert.equal(state.activeRunId, runs[2].id, "active run untouched");
+	assert.equal(Object.keys(state.tasks).length, 1, "tasks of archived runs removed");
+	assert.equal(Object.keys(state.dispatches).length, 1);
+	// The log moved with the run and the manifest records the history.
+	const archivedDir = result.dirs[runs[0].id];
+	assert.ok(existsSync(join(archivedDir, "run.json")));
+	assert.ok(existsSync(join(archivedDir, "logs")));
+	const manifest = JSON.parse(readFileSync(join(archivedDir, "run.json"), "utf8"));
+	assert.equal(manifest.run.name, "old-1");
+	assert.equal(manifest.tasks.length, 1);
+	assert.equal(manifest.dispatches[0].agent, "worker");
+
+	// Archiving an explicit run ignores `keep`.
+	const explicit = archiveRuns(dir, state, { runIds: [runs[2].id] });
+	assert.deepEqual(explicit.archived, [runs[2].id]);
+	assert.equal(state.activeRunId, undefined, "no run left to be active");
+	assert.deepEqual(archiveRuns(dir, state, { keep: 5 }), { archived: [], dirs: {}, kept: [] });
+	rmSync(dir, { recursive: true, force: true });
 });
 
 await test("worker invocation resolves to a runnable command", () => {

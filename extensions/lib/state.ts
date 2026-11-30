@@ -24,6 +24,9 @@ export interface StorePaths {
 	stateFile: string;
 	logsDir: string;
 	mailDir: string;
+	promptsDir: string;
+	archiveDir: string;
+	exportsDir: string;
 }
 
 export function storePaths(root: string): StorePaths {
@@ -32,6 +35,9 @@ export function storePaths(root: string): StorePaths {
 		stateFile: join(root, "state.json"),
 		logsDir: join(root, "logs"),
 		mailDir: join(root, "mail"),
+		promptsDir: join(root, "prompts"),
+		archiveDir: join(root, "archive"),
+		exportsDir: join(root, "exports"),
 	};
 }
 
@@ -225,4 +231,87 @@ export function totalUsage(state: OrchestraState, runId?: string) {
 
 export function isTerminalStatus(status: DispatchStatus): boolean {
 	return status !== "starting" && status !== "running" && status !== "question";
+}
+
+
+// ---------------------------------------------------------------------------
+// archiving: keep state.json small without losing history
+// ---------------------------------------------------------------------------
+
+export interface ArchiveResult {
+	/** Runs moved out of the live state. */
+	archived: string[];
+	/** Where each run was written, keyed by run id. */
+	dirs: Record<string, string>;
+	/** Runs still live afterwards. */
+	kept: string[];
+}
+
+export interface ArchiveOptions {
+	/** Keep this many of the most recent runs; everything older is archived. */
+	keep?: number;
+	/** Archive exactly these runs, whatever `keep` says. */
+	runIds?: string[];
+}
+
+/**
+ * Move whole runs (tasks, dispatches, gates, logs, prompts, mail) into
+ * `archive/<runId>/`. The live `state.json` keeps only what is still useful.
+ */
+export function archiveRuns(root: string, state: OrchestraState, options: ArchiveOptions = {}): ArchiveResult {
+	const paths = storePaths(root);
+	const runs = Object.values(state.runs).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+	const keep = Math.max(0, options.keep ?? 5);
+	const explicit = options.runIds?.length ? options.runIds : undefined;
+
+	const targets = explicit
+		? runs.filter((run) => explicit.includes(run.id))
+		: runs.filter((run, index) => index >= keep && run.id !== state.activeRunId);
+
+	const result: ArchiveResult = { archived: [], dirs: {}, kept: [] };
+	if (targets.length === 0) {
+		result.kept = runs.map((run) => run.id);
+		return result;
+	}
+
+	mkdirSync(paths.archiveDir, { recursive: true });
+	for (const run of targets) {
+		const dir = join(paths.archiveDir, run.id);
+		mkdirSync(join(dir, "logs"), { recursive: true });
+		mkdirSync(join(dir, "prompts"), { recursive: true });
+		mkdirSync(join(dir, "mail"), { recursive: true });
+
+		const tasks = listTasks(state, run.id);
+		const dispatches = listDispatches(state, run.id);
+		const gates = Object.values(state.gates).filter((gate) => gate.runId === run.id);
+
+		for (const dispatch of dispatches) {
+			const logFile = join(paths.logsDir, `${dispatch.id}.jsonl`);
+			if (existsSync(logFile)) renameSync(logFile, join(dir, "logs", `${dispatch.id}.jsonl`));
+			const promptFile = join(paths.promptsDir, `${dispatch.id}.md`);
+			if (existsSync(promptFile)) renameSync(promptFile, join(dir, "prompts", `${dispatch.id}.md`));
+			const mail = join(paths.mailDir, dispatch.id);
+			if (existsSync(mail)) renameSync(mail, join(dir, "mail", dispatch.id));
+			delete state.dispatches[dispatch.id];
+		}
+
+		writeFileSync(
+			join(dir, "run.json"),
+			`${JSON.stringify({ run, tasks, dispatches, gates, archivedAt: nowIso() }, null, 2)}\n`,
+			"utf8",
+		);
+
+		for (const task of tasks) delete state.tasks[task.id];
+		for (const gate of gates) delete state.gates[gate.id];
+		delete state.runs[run.id];
+		result.archived.push(run.id);
+		result.dirs[run.id] = dir;
+	}
+
+	if (state.activeRunId && !state.runs[state.activeRunId]) {
+		const next = Object.values(state.runs).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+		state.activeRunId = next?.id;
+	}
+	result.kept = Object.keys(state.runs);
+	return result;
 }

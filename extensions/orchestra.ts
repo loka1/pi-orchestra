@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 
 import { type AgentScope, discoverAgents, findAgent } from "./lib/agents.ts";
 import { type OrchestraConfig, DEFAULT_CONFIG, loadConfig, resolveStateDir } from "./lib/config.ts";
-import { type Dispatch, type Gate, type OrchestraState, type Task, activeRun, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, nowIso, refreshTaskReadiness, runOf, saveState, storePaths } from "./lib/state.ts";
+import { type Dispatch, type Gate, type OrchestraState, type Task, activeRun, archiveRuns, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, listDispatches, listTasks, loadState, nowIso, refreshTaskReadiness, runOf, saveState, storePaths } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
 import { readTranscript, transcriptText } from "./lib/log.ts";
 import {
@@ -84,6 +84,7 @@ const COORDINATOR_ACTIONS = [
 	"wait",
 	"answer",
 	"gate_list",
+	"archive",
 	"reset",
 ] as const;
 
@@ -811,6 +812,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			deps: Type.Optional(Type.Array(Type.String())),
 			timeoutMs: Type.Optional(Type.Number()),
 			tailLines: Type.Optional(Type.Number()),
+			keep: Type.Optional(Type.Number({ description: "archive: how many of the newest runs to keep (default 5)." })),
 			filter: Type.Optional(
 				Type.String({ description: "Only rows matching this text (title, id, agent or status). Used by status/task_list/worker_list." }),
 			),
@@ -1042,6 +1044,23 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					const gates = Object.values(runtime.state.gates).filter((gate) => gate.status === "pending");
 					if (gates.length === 0) return textResult("No pending questions.");
 					return textResult(gates.map(questionReport).join("\n\n"));
+				}
+
+				case "archive": {
+					const result = archiveRuns(runtime.root, runtime.state, {
+						keep: params.keep ?? 5,
+						runIds: params.runId ? [params.runId] : undefined,
+					});
+					persist();
+					if (result.archived.length === 0) {
+						return textResult(
+							`Nothing to archive: ${result.kept.length} run(s) live. Use keep=<n> to archive all but the newest n.`,
+						);
+					}
+					const lines = [`Archived ${result.archived.length} run(s):`];
+					for (const id of result.archived) lines.push(`  ${id} → ${result.dirs[id]}`);
+					lines.push(`${result.kept.length} run(s) left live.`);
+					return textResult(lines.join("\n"), { archived: result.archived });
 				}
 
 				case "reset": {
@@ -1510,6 +1529,18 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					notify(ctx, `Stopped ${dispatch.id}.`, "info");
 					return;
 				}
+				case "archive": {
+					const keep = Number(arg.trim() || 5);
+					const result = archiveRuns(runtime.root, runtime.state, { keep: Number.isFinite(keep) ? keep : 5 });
+					persist();
+					notify(
+						ctx,
+						result.archived.length
+							? `Archived ${result.archived.length} run(s) to ${storePaths(runtime.root).archiveDir}. ${result.kept.length} live.`
+							: `Nothing to archive (${result.kept.length} run(s) live).`,
+					);
+					return;
+				}
 				case "questions": {
 					const gates = Object.values(runtime.state.gates).filter((gate) => gate.status === "pending");
 					notify(ctx, gates.length > 0 ? gates.map(questionReport).join("\n\n") : "No pending questions.");
@@ -1531,7 +1562,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				default:
 					notify(
 						ctx,
-						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|questions|config]",
+						"Usage: /orchestra [browse [query]|find <query>|open <id>|status|tasks|workers|read <id>|watch <id>|unwatch|stop <id>|archive [keep]|questions|config]",
 						"error",
 					);
 			}
