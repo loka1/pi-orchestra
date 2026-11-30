@@ -30,6 +30,7 @@ import {
 	setTaskDeps,
 	storePaths,
 } from "../extensions/lib/state.ts";
+import { matchesItem, parseFilter } from "../extensions/lib/format.ts";
 import { pendingQuestions, postQuestion, readAnswer, waitForAnswer, writeAnswer } from "../extensions/lib/mail.ts";
 import { readTranscript, renderLogLine, searchLogs, searchTranscript, transcriptText } from "../extensions/lib/log.ts";
 import { redact, redactRecord } from "../extensions/lib/redact.ts";
@@ -578,6 +579,55 @@ await test("templates parse into a run and ordered tasks", () => {
 	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
 	assert.equal(findTemplate(cwd, "missing"), undefined);
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("structured filters combine fields and free text", () => {
+	const parsed = parseFilter("status:failed agent:reviewer cost:>0.1 fix bug");
+	assert.equal(parsed.terms.length, 3);
+	assert.deepEqual(parsed.text, ["fix", "bug"]);
+	assert.deepEqual(
+		parsed.terms.map((term) => `${term.field}${term.operator}${term.value}`),
+		["status:failed", "agent:reviewer", "cost>0.1"],
+	);
+
+	const worker = {
+		id: "dispatch_abc",
+		kind: "worker",
+		status: "failed",
+		title: "Port the backend",
+		meta: "reviewer · commandcode/deepseek-v4.1-flash",
+		runId: "run_1",
+		agent: "reviewer",
+		model: "commandcode/deepseek-v4.1-flash",
+		cost: 0.25,
+		turns: 7,
+	};
+	assert.ok(matchesItem(worker, "status:failed"));
+	assert.ok(!matchesItem(worker, "status:done"));
+	assert.ok(matchesItem(worker, "agent:review"));
+	assert.ok(matchesItem(worker, "model:commandcode"));
+	assert.ok(matchesItem(worker, "cost:>0.1"));
+	assert.ok(!matchesItem(worker, "cost:<0.1"));
+	assert.ok(matchesItem(worker, "turns:>=7"));
+	assert.ok(!matchesItem(worker, "turns<7"));
+	assert.ok(matchesItem(worker, "kind:worker backend"));
+	assert.ok(!matchesItem(worker, "kind:task"));
+	// An unknown field and a trailing colon stay free text.
+	assert.deepEqual(parseFilter("fix: the bug").text, ["fix", "the", "bug"]);
+	assert.ok(!matchesItem(worker, "fix:"));
+
+	const state = loadState(root);
+	const run = createRun(state, { name: "filter-run" });
+	const task = createTask(state, { runId: run.id, title: "filtered task" });
+	const dispatch = createDispatch(state, { runId: run.id, taskId: task.id, agent: "reviewer", spec: "x", keepOpen: false });
+	dispatch.usage.cost = 0.3;
+	dispatch.usage.turns = 4;
+	assert.equal(browseItems(state, run, "workers", "cost:>0.1").length, 1);
+	assert.equal(browseItems(state, run, "workers", "cost:>1").length, 0);
+	assert.equal(browseItems(state, run, "workers", "agent:review").length, 1);
+	assert.equal(browseItems(state, run, "workers", "agent:worker").length, 0);
+	assert.equal(browseItems(state, run, "workers", "status:starting").length, 1);
+	assert.equal(browseItems(state, run, "workers", "filtered").length, 1);
 });
 
 await test("dependency cycles are refused and flagged", () => {
