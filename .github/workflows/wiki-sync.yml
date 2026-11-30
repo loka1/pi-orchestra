@@ -1,14 +1,26 @@
 name: Sync wiki
 
-# Syncs the version-controlled `wiki/` folder to the GitHub wiki.
-# Requires a PAT with "repo" (or fine-grained "Contents: read/write") scope
-# stored as the `WIKI_TOKEN` repository secret. GITHUB_TOKEN cannot push to the wiki.
+# Mirrors the version-controlled `wiki/` folder to the GitHub wiki.
+#
+# Two steps, on purpose:
+#   1. validate — every page is named, linked from Home and has a title. Runs
+#      everywhere, no credentials, and fails the check on a broken page.
+#   2. sync — clones `<repo>.wiki.git` and replaces its pages. Needs a PAT in
+#      `WIKI_TOKEN`: GITHUB_TOKEN cannot push to another repository, and GitHub
+#      only creates the wiki repository once the first page exists in the web UI.
+#      When either prerequisite is missing the step warns instead of failing:
+#      an uninitialised wiki is a setup task, not a broken commit.
 on:
   push:
     branches:
       - main
     paths:
       - "wiki/**"
+      - ".github/workflows/wiki-sync.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   sync-wiki:
@@ -16,26 +28,86 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Sync wiki pages
-        env:
-          GH_TOKEN: ${{ secrets.WIKI_TOKEN }}
+      - name: Validate wiki pages
         run: |
-          set -e
+          set -euo pipefail
+          cd wiki
+          status=0
+          pages=$(ls *.md | sed 's/\.md$//')
+          for page in $pages; do
+            # Every page needs an H1 so the GitHub sidebar has a title.
+            if ! head -n 5 "$page.md" | grep -q '^# '; then
+              echo "::error file=wiki/$page.md::missing a '# Title' heading in the first lines"
+              status=1
+            fi
+            # Home is the entry point; every other page must be linked from it.
+            if [ "$page" != "Home" ] && ! grep -q "\[\[$page\]\]" Home.md; then
+              echo "::error file=wiki/Home.md::no [[$page]] link (page would be unreachable)"
+              status=1
+            fi
+          done
+          # [[Links]] must point at a page that exists.
+          for target in $(grep -ho '\[\[[^]]*\]\]' *.md | sed 's/\[\[\(.*\)\]\]/\1/' | sort -u); do
+            if [ ! -f "$target.md" ]; then
+              echo "::error::wiki link [[$target]] has no $target.md"
+              status=1
+            fi
+          done
+          [ "$status" -eq 0 ] && echo "wiki: $(( $(ls *.md | wc -l) )) pages validated"
+          exit "$status"
+
+      - name: Check wiki prerequisites
+        id: preflight
+        env:
+          WIKI_TOKEN: ${{ secrets.WIKI_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WIKI_TOKEN:-}" ]; then
+            echo "::warning::WIKI_TOKEN is not set — skipping the wiki sync. Add a PAT with 'Contents: read and write' as the WIKI_TOKEN secret."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git ls-remote "https://x-access-token:${WIKI_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git" HEAD >/dev/null 2>&1; then
+            echo "::warning::The wiki repository does not exist yet. Open https://github.com/${GITHUB_REPOSITORY}/wiki, create any page once (it can be empty), then re-run this workflow."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Sync wiki pages
+        if: steps.preflight.outputs.ready == 'true'
+        env:
+          WIKI_TOKEN: ${{ secrets.WIKI_TOKEN }}
+        run: |
+          set -euo pipefail
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           rm -rf /tmp/wiki
-          git clone "https://x-access-token:${GH_TOKEN}@github.com/loka1/pi-orchestra.wiki.git" /tmp/wiki
+          git clone --quiet "https://x-access-token:${WIKI_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git" /tmp/wiki
 
-          # Replace all existing .md pages with the version-controlled ones
+          # Replace every page with the version-controlled set (sidebars included).
           find /tmp/wiki -maxdepth 1 -name '*.md' -delete
           cp "$GITHUB_WORKSPACE"/wiki/*.md /tmp/wiki/
 
           cd /tmp/wiki
           git add -A
           if git diff --cached --quiet; then
-            echo "No wiki changes to sync."
-          else
-            git commit -m "Sync wiki from repo (wiki/)"
-            git push origin HEAD:master
+            echo "Wiki already up to date."
+            exit 0
           fi
+          git commit --quiet -m "Sync wiki from ${GITHUB_SHA::7} (wiki/)"
+          git push --quiet origin HEAD:master
+          echo "Synced $(ls *.md | wc -l) pages to the wiki."
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Wiki"
+            if [ "${{ steps.preflight.outputs.ready }}" = "true" ]; then
+              echo "Pages validated and synced."
+            else
+              echo "Pages validated. Sync skipped — see the warnings in this run for the one-time setup step."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

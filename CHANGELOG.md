@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registered in the worker, and the bare `--model deepseek/deepseek-v4.1-flash`
   was read as `provider/id`, silently running `(deepseek) deepseek-v4-pro`.
 
+### Fixed (CI)
+
+- The **Sync wiki** workflow no longer fails when the wiki has not been initialised
+  or `WIKI_TOKEN` is missing. It validates every page first (H1 title, linked from
+  `Home`, `[[links]]` resolve), then warns and skips the push. GitHub only creates
+  `<repo>.wiki.git` after the first page is saved in the web UI, so the old job
+  failed with `repository not found` until then.
+
 ### Changed
 
 - Workers are started with an explicit `--provider <name> --model <id>` pair,
