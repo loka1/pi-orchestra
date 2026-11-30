@@ -48,6 +48,33 @@ interface Theme {
 	bold: (text: string) => string;
 }
 
+/**
+ * Page/home/end keys, matched defensively: different terminals send different
+ * sequences, and a user keybinding may have moved the default action.
+ */
+function navKey(
+	data: string,
+	keybindings: { matches(data: string, action: string): boolean },
+): "pageUp" | "pageDown" | "home" | "end" | undefined {
+	// CSI with modifiers: \x1b[5~, \x1b[5;2~, \x1b[5;5~ (ctrl), \x1b[[5~ …
+	if (keybindings.matches(data, "tui.select.pageUp") || matchesKey(data, Key.pageUp) || /^\x1b\[\[?5[;0-9]*~$/.test(data)) {
+		return "pageUp";
+	}
+	if (keybindings.matches(data, "tui.select.pageDown") || matchesKey(data, Key.pageDown) || /^\x1b\[\[?6[;0-9]*~$/.test(data)) {
+		return "pageDown";
+	}
+	if (
+		matchesKey(data, Key.home) ||
+		/^\x1b\[(H|1~|7~|1;\d+H|7;\d+~)$/.test(data)
+	) {
+		return "home";
+	}
+	if (matchesKey(data, Key.end) || /^\x1b\[(F|4~|8~|1;\d+F|8;\d+~)$/.test(data)) {
+		return "end";
+	}
+	return undefined;
+}
+
 function statusColor(item: BrowseItem): string {
 	if (item.status === "question") return "warning";
 	if (item.status === "running" || item.status === "starting") return "accent";
@@ -75,6 +102,7 @@ export function createBrowseComponent(
 
 	let searching = false;
 	let list: SelectList | undefined;
+	let pageSize = 10;
 	let signature = "";
 	let cachedWidth = -1;
 	let cachedLines: string[] | undefined;
@@ -100,6 +128,7 @@ export function createBrowseComponent(
 
 		const previous = list?.getSelectedItem()?.value ?? session.selectedId;
 		const maxVisible = Math.max(5, Math.min(20, (tui.terminal?.rows ?? 30) - 10));
+		pageSize = maxVisible;
 		const next = new SelectList(
 			items.map((item) => ({
 				value: item.id,
@@ -221,8 +250,51 @@ export function createBrowseComponent(
 			repaintSoon();
 			return;
 		}
-		if (keybindings.matches(data, "tui.select.pageUp") || keybindings.matches(data, "tui.select.pageDown")) {
-			active.handleInput(data);
+		// Movement is computed here rather than delegated, so page/home/end behave the
+		// same whatever the terminal sends and whatever the keybinding is called.
+		const nav = navKey(data, keybindings);
+		if (nav) {
+			const items = currentItems();
+			if (items.length > 0) {
+				const current = active.getSelectedItem();
+				const index = current ? Math.max(0, items.findIndex((entry) => entry.id === current.value)) : 0;
+				const step = pageSize;
+				const target =
+					nav === "home"
+						? 0
+						: nav === "end"
+							? items.length - 1
+							: nav === "pageUp"
+								? index - step
+								: index + step;
+				active.setSelectedIndex(Math.max(0, Math.min(items.length - 1, target)));
+			}
+			repaintSoon();
+			return;
+		}
+		if (data === "g" || data === "G") {
+			const items = currentItems();
+			if (items.length > 0) active.setSelectedIndex(data === "g" ? 0 : items.length - 1);
+			repaintSoon();
+			return;
+		}
+		if (data === "\u0004" || data === "\u0006") {
+			// ctrl+d / ctrl+f: half page down / down a page
+			const items = currentItems();
+			const current = active.getSelectedItem();
+			const index = current ? Math.max(0, items.findIndex((entry) => entry.id === current.value)) : 0;
+			const step = data === "\u0004" ? Math.max(1, Math.floor(pageSize / 2)) : pageSize;
+			active.setSelectedIndex(Math.max(0, Math.min(items.length - 1, index + step)));
+			repaintSoon();
+			return;
+		}
+		if (data === "\u0015" || data === "\u0002") {
+			// ctrl+u / ctrl+b: half page up / up a page
+			const items = currentItems();
+			const current = active.getSelectedItem();
+			const index = current ? Math.max(0, items.findIndex((entry) => entry.id === current.value)) : 0;
+			const step = data === "\u0015" ? Math.max(1, Math.floor(pageSize / 2)) : pageSize;
+			active.setSelectedIndex(Math.max(0, Math.min(items.length - 1, index - step)));
 			repaintSoon();
 			return;
 		}
@@ -359,7 +431,7 @@ export function createDetailComponent(
 				"",
 				...view.map((line) => truncateToWidth(line, width)),
 				"",
-				theme.fg("dim", "↑↓ scroll · pgup/pgdn page · f follow · esc back · q back"),
+				theme.fg("dim", "↑↓ scroll · pgup/pgdn · home/end · g/G · ctrl+d/u · f follow · esc back"),
 			];
 			cachedWidth = width;
 			cachedLines = lines;
@@ -378,28 +450,33 @@ export function createDetailComponent(
 				repaintSoon();
 				return;
 			}
+			const nav = navKey(data, keybindings);
 			if (keybindings.matches(data, "tui.select.up") || data === "k") {
 				following = false;
 				offset -= 1;
-			}
-			else if (keybindings.matches(data, "tui.select.down") || data === "j") {
+			} else if (keybindings.matches(data, "tui.select.down") || data === "j") {
 				following = false;
 				offset += 1;
-			}
-			else if (keybindings.matches(data, "tui.select.pageUp")) {
+			} else if (nav === "pageUp") {
 				following = false;
 				offset -= size;
-			}
-			else if (keybindings.matches(data, "tui.select.pageDown") || data === " ") offset += size;
-			else if (matchesKey(data, Key.home)) {
+			} else if (nav === "pageDown" || data === " ") {
+				following = false;
+				offset += size;
+			} else if (nav === "home" || data === "g") {
 				following = false;
 				offset = 0;
-			}
-			else if (matchesKey(data, Key.end)) {
+			} else if (nav === "end" || data === "G") {
 				following = true;
 				offset = Number.MAX_SAFE_INTEGER;
-			}
-			else return;
+			} else if (data === "\u0004" || data === "\u0006") {
+				// ctrl+d / ctrl+f: half page down / page down
+				following = false;
+				offset += data === "\u0004" ? Math.max(1, Math.floor(size / 2)) : size;
+			} else if (data === "\u0015" || data === "\u0002") {
+				following = false;
+				offset -= data === "\u0015" ? Math.max(1, Math.floor(size / 2)) : size;
+			} else return;
 			repaintSoon();
 		},
 		invalidate,
