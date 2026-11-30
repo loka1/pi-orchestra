@@ -31,7 +31,8 @@ import { type OrchestraConfig, DEFAULT_CONFIG, loadConfig, resolveStateDir } fro
 import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, activeRun, archiveRuns, pidAlive, pruneStore, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, killPid, listDispatches, listTasks, loadState, newId,
 	reconcileOrphans, setTaskDeps, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
-import { readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
+import { readRecords, readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
+import { type ChatBlock, chatBlockFromEvent, chatBlocks, chatText } from "./lib/chat.ts";
 import { metricsJsonl, metricsTable, runMetrics, runReport } from "./lib/metrics.ts";
 import { diffReport, gitDiff, gitHead, statText } from "./lib/git.ts";
 import { planRetry } from "./lib/retry.ts";
@@ -39,6 +40,7 @@ import {
 	browseItems,
 	dispatchGlyph,
 	dispatchReport,
+	fit,
 	formatCost,
 	formatTokens,
 	liveDispatches,
@@ -57,6 +59,7 @@ import {
 	createDetailComponent,
 	detailTitle,
 } from "./ui/browse.ts";
+import { createJoinComponent, joinTitle } from "./ui/join.ts";
 import {
 	type ModelRef,
 	formatModel,
@@ -98,6 +101,7 @@ const COORDINATOR_ACTIONS = [
 	"diff",
 	"budget",
 	"report",
+	"chat",
 	"reset",
 ] as const;
 
@@ -209,6 +213,8 @@ interface Runtime {
 	stalled: Set<string>;
 	/** Dispatches whose process outlived a previous coordinator session. */
 	orphans: string[];
+	/** The worker whose chat is joined, with its live conversation. */
+	joined?: { dispatchId: string; blocks: ChatBlock[]; repaint?: () => void };
 	lastWidget?: string;
 	watchId?: string;
 	widgetMounted?: boolean;
@@ -335,7 +341,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		runtime.pollTimer = setInterval(() => void pollMail(), 1000);
 		runtime.pollTimer.unref?.();
 		runtime.uiTimer = setInterval(() => {
-			if (!runtime.uiDirty && !runtime.watchId && !runtime.browseRepaint) return;
+			if (!runtime.uiDirty && !runtime.watchId && !runtime.browseRepaint && !runtime.joined) return;
 			runtime.uiDirty = false;
 			refreshUI(lastCtx);
 		}, 500);
@@ -952,6 +958,14 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						}).catch(() => undefined);
 					}
 				}
+				const joined = runtime.joined;
+				if (joined && joined.dispatchId === current.id) {
+					const blocks = chatBlockFromEvent(event);
+					if (blocks.length > 0) {
+						joined.blocks.push(...blocks);
+						joined.repaint?.();
+					}
+				}
 				runtime.uiDirty = true;
 				checkWorkerBudget(current);
 			},
@@ -1246,6 +1260,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			),
 			retries: Type.Optional(
 				Type.Number({ description: "worker_start: extra attempts after a failure (0 = none, default from config)." }),
+			),
+			includeThinking: Type.Optional(
+				Type.Boolean({ description: "chat: include the worker's thinking blocks." }),
 			),
 			filter: Type.Optional(
 				Type.String({ description: "Only rows matching this text (title, id, agent or status). Used by status/task_list/worker_list." }),
@@ -1616,6 +1633,15 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					return textResult(
 						diffReport(summary, `dispatch ${dispatch.id} (${dispatch.agent}, ${dispatch.status})`),
 						{ dispatchId: dispatch.id, baseCommit: base, files: summary?.files ?? [] },
+					);
+				}
+
+				case "chat": {
+					const dispatch = requireDispatch(params.dispatch);
+					const blocks = conversationFor(dispatch);
+					return textResult(
+						`${dispatch.id} — ${dispatch.agent} — ${dispatch.status}\n\n${chatText(blocks, { thinking: params.includeThinking === true })}`,
+						{ dispatchId: dispatch.id, blocks: blocks.length },
 					);
 				}
 
@@ -2041,6 +2067,153 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		return id ? runtime.state.dispatches[id] : undefined;
 	}
 
+	/** Seed a dispatch's conversation from its log, so joining shows the history. */
+	function conversationFor(dispatch: Dispatch): ChatBlock[] {
+		const blocks = chatBlocks(readRecords(logPath(dispatch.id), 3000));
+		if (blocks.length === 0) blocks.push({ kind: "note", text: "no events yet" });
+		return blocks;
+	}
+
+	/** Send typed text to a joined worker, choosing steer/prompt by its state. */
+	async function sendToJoined(ctx: ExtensionContext, dispatch: Dispatch, text: string): Promise<string> {
+		const joined = runtime.joined;
+		if (joined && joined.dispatchId === dispatch.id) {
+			joined.blocks.push({ kind: "user", text });
+			joined.repaint?.();
+		}
+		const worker = runtime.workers.get(dispatch.id);
+		const current = runtime.state.dispatches[dispatch.id] ?? dispatch;
+		if (!worker || worker.exited) {
+			if (current.sessionId) {
+				return "That worker's process is gone. Type /resume to continue it in the same session.";
+			}
+			return "That worker's process is gone and it kept no session. Use /retry to start a repair dispatch.";
+		}
+		if (current.status === "running" || current.status === "question") {
+			await worker.steer(text);
+			return "steered the running worker";
+		}
+		await worker.prompt(text);
+		current.status = "running";
+		persist();
+		return "sent as a follow-up turn";
+	}
+
+	/** Slash commands available in the joined composer. */
+	async function joinCommand(
+		ctx: ExtensionContext,
+		dispatch: Dispatch,
+		command: string,
+		argument: string,
+		exit: (target: "orchestra" | "main") => void,
+	): Promise<string | undefined> {
+		switch (command) {
+			case "help":
+				return "/stop /retry /resume /diff /open /back /exit /thinking /tools";
+			case "stop": {
+				await stopDispatchNow(dispatch, "Stopped from the joined chat.");
+				return "stopped the worker";
+			}
+			case "retry": {
+				const { dispatch: next } = await startWorker({
+					ctx,
+					spec: dispatch.spec,
+					agentName: dispatch.agent,
+					taskId: dispatch.taskId,
+					model: dispatch.model,
+					provider: dispatch.provider,
+					thinking: dispatch.thinking,
+					tools: dispatch.tools,
+					budgetUsd: dispatch.budgetUsd,
+					budgetMs: dispatch.budgetMs,
+					retryOf: dispatch,
+				});
+				exit("orchestra");
+				return `started repair dispatch ${shortId(next.id)}`;
+			}
+			case "resume": {
+				const { dispatch: next } = await startWorker({
+					ctx,
+					spec: dispatch.spec,
+					agentName: dispatch.agent,
+					taskId: dispatch.taskId,
+					model: dispatch.model,
+					provider: dispatch.provider,
+					thinking: dispatch.thinking,
+					tools: dispatch.tools,
+					budgetUsd: dispatch.budgetUsd,
+					budgetMs: dispatch.budgetMs,
+					resumeFrom: dispatch,
+					message: argument || undefined,
+				});
+				exit("orchestra");
+				return `resumed as ${shortId(next.id)}`;
+			}
+			case "diff": {
+				const summary = gitDiff(ctx.cwd, dispatch.baseCommit, { maxLines: 200 });
+				const files = summary ? summary.files.length : 0;
+				return summary ? `${files} changed file(s) — open the browser and press D for the patch` : "no diff available";
+			}
+			case "open": {
+				exit("orchestra");
+				return undefined;
+			}
+			case "back":
+			case "exit": {
+				exit(command === "back" ? "main" : "orchestra");
+				return undefined;
+			}
+			default:
+				return `unknown command /${command} — try /help`;
+		}
+	}
+
+	/**
+	 * Join a worker's chat: a full-screen conversation you can type into. Esc goes
+	 * back to the browser, ctrl+g to the main session.
+	 */
+	async function joinWorker(ctx: ExtensionContext, dispatch: Dispatch, options: { fromBrowser?: boolean } = {}): Promise<void> {
+		if (ctx.mode !== "tui") {
+			notify(ctx, chatText(conversationFor(dispatch), { thinking: true }));
+			return;
+		}
+		for (;;) {
+			const blocks = conversationFor(dispatch);
+			const joined = { dispatchId: dispatch.id, blocks, repaint: undefined as (() => void) | undefined };
+			runtime.joined = joined;
+			const exit = await ctx.ui.custom<"orchestra" | "main">((tui, theme, keybindings, done) =>
+				createJoinComponent(tui as never, theme as never, keybindings as never, done, {
+					title: () => joinTitle(runtime.state.dispatches[dispatch.id] ?? dispatch),
+					header: () => {
+						const current = runtime.state.dispatches[dispatch.id];
+						if (!current) return ["this dispatch is gone"];
+						const task = current.taskId ? runtime.state.tasks[current.taskId] : undefined;
+						return [
+							`${dispatchGlyph(current)} ${current.status} · ${task?.title ?? fit(current.spec.split("\n")[0] ?? "", 60)}`,
+							`${formatModel(current)} · ${current.usage.turns} turns · ${current.usage.toolCalls} tools · ${formatCost(current.usage.cost)}${
+								current.budgetUsd ? ` of ${formatCost(current.budgetUsd)}` : ""
+							}${current.retryAt ? ` · retry queued ${current.retryAt}` : ""}`,
+						];
+					},
+					blocks: () => joined.blocks,
+					send: async (text) => sendToJoined(ctx, dispatch, text),
+					command: async (command, argument, doneExit) => joinCommand(ctx, dispatch, command, argument, doneExit),
+					editor: async (current) => ctx.ui.editor("Message the worker", current),
+					onMount: (repaint) => {
+						joined.repaint = repaint;
+					},
+				}) as never,
+			);
+			runtime.joined = undefined;
+			if (exit === "orchestra" && (options.fromBrowser ?? false)) return;
+			if (exit === "orchestra") {
+				await openBrowser(ctx);
+				return;
+			}
+			return;
+		}
+	}
+
 	async function openBrowser(ctx: ExtensionContext, initial: Partial<BrowseSession> = {}): Promise<void> {
 		const session: BrowseSession = {
 			scope: initial.scope ?? "tasks",
@@ -2100,6 +2273,17 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				continue;
 			}
 
+			if (result.kind === "join") {
+				session.selectedId = result.item.id;
+				const joinTarget = dispatchFor(result.item);
+				if (!joinTarget) {
+					notify(ctx, "That item has no worker to join yet.", "warning");
+					continue;
+				}
+				runtime.browseRepaint = undefined;
+				await joinWorker(ctx, joinTarget, { fromBrowser: true });
+				continue;
+			}
 			if (result.kind === "copy") {
 				const ids = result.items.map((entry) => entry.dispatchId ?? entry.id);
 				ctx.ui.setEditorText(ids.join(" "));
@@ -2430,6 +2614,31 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						}
 					}
 					notify(ctx, `Broadcast to ${targets.length} worker(s):\n${lines.join("\n")}`);
+					return;
+				}
+				case "join": {
+					const target = arg.trim();
+					if (!target) {
+						notify(ctx, "Usage: /orchestra join <dispatch id>", "error");
+						return;
+					}
+					const dispatch = requireDispatch(target);
+					await joinWorker(ctx, dispatch);
+					return;
+				}
+				case "back": {
+					// Symmetry for people who type it instead of pressing esc in a joined chat.
+					notify(ctx, "Back in the coordinator session.");
+					return;
+				}
+				case "chat": {
+					const target = arg.trim();
+					if (!target) {
+						notify(ctx, "Usage: /orchestra chat <dispatch id>", "error");
+						return;
+					}
+					const dispatch = requireDispatch(target);
+					notify(ctx, chatText(conversationFor(dispatch), { thinking: true }));
 					return;
 				}
 				case "grep": {

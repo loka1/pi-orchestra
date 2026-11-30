@@ -273,7 +273,7 @@ export function widgetRows(state: OrchestraState, run?: Run, options: WidgetOpti
 	return out;
 }
 
-function fit(text: string, width: number): string {
+export function fit(text: string, width: number): string {
 	const flat = text.replace(/\s+/g, " ").trim();
 	if (flat.length <= width) return flat;
 	return `${flat.slice(0, Math.max(0, width - 1)).trimEnd()}…`;

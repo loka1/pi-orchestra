@@ -22,6 +22,7 @@ export type BrowseResult =
 	| { kind: "follow"; item: BrowseItem }
 	| { kind: "log"; item: BrowseItem }
 	| { kind: "diff"; item: BrowseItem }
+	| { kind: "join"; item: BrowseItem }
 	| { kind: "useRun"; item: BrowseItem };
 
 export interface BrowseSession {
@@ -169,7 +170,7 @@ export function createBrowseComponent(
 	function footer(): string {
 		const keys = searching
 			? "type to filter · enter keep · esc clear"
-			: `↑↓ · ⏎ · space mark${marked.size ? `(${marked.size})` : ""} · x stop · r retry · c copy · d log · D diff · m msg · s/t · tab · q quit`;
+			: `↑↓ · ⏎ · j join · d log · D diff · space mark${marked.size ? `(${marked.size})` : ""} · x stop · r retry · c copy · s/t · tab · q`;
 		return theme.fg("dim", keys);
 	}
 
@@ -240,13 +241,13 @@ export function createBrowseComponent(
 			repaintSoon();
 			return;
 		}
-		if (keybindings.matches(data, "tui.select.up") || data === "k") {
-			active.handleInput(data === "k" ? "\u001b[A" : data);
+		if (keybindings.matches(data, "tui.select.up")) {
+			active.handleInput(data);
 			repaintSoon();
 			return;
 		}
-		if (keybindings.matches(data, "tui.select.down") || data === "j") {
-			active.handleInput(data === "j" ? "\u001b[B" : data);
+		if (keybindings.matches(data, "tui.select.down")) {
+			active.handleInput(data);
 			repaintSoon();
 			return;
 		}
@@ -349,6 +350,9 @@ export function createBrowseComponent(
 				return;
 			case "D":
 				if (item) done({ kind: "diff", item });
+				return;
+			case "j":
+				if (item) done({ kind: "join", item });
 				return;
 			case "o":
 				if (item) done({ kind: "useRun", item });

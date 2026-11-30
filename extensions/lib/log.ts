@@ -42,7 +42,7 @@ export function renderLogLine(line: string): LogEntry | undefined {
 			return { kind: "settle", text: record.aborted === true ? "settled (aborted)" : "settled" };
 		case "tool_execution_start": {
 			const args = record.args as Record<string, unknown> | undefined;
-			return { kind: "tool", text: `${String(record.toolName ?? "tool")}${summarizeArgs(args)}` };
+			return { kind: "tool", text: `${String(record.toolName ?? "tool")}${toolArgsSummary(args)}` };
 		}
 		case "tool_execution_end": {
 			const isError = record.isError === true;
@@ -77,7 +77,8 @@ export function renderLogLine(line: string): LogEntry | undefined {
 	}
 }
 
-function summarizeArgs(args: Record<string, unknown> | undefined): string {
+/** One-line hint about a tool call's most interesting argument. */
+export function toolArgsSummary(args: Record<string, unknown> | undefined): string {
 	if (!args) return "";
 	const interesting = ["command", "path", "file_path", "pattern", "query", "url", "message"];
 	for (const key of interesting) {
@@ -91,6 +92,29 @@ function summarizeArgs(args: Record<string, unknown> | undefined): string {
 }
 
 /** Parse a whole log file into at most `maxEntries` compact entries (tail). */
+/** Raw events from a worker log, newest `limit` only. */
+export function readRecords(logPath: string, limit = 2000): Array<Record<string, unknown>> {
+	if (!existsSync(logPath)) return [];
+	let raw: string;
+	try {
+		raw = readFileSync(logPath, "utf8");
+	} catch {
+		return [];
+	}
+	const lines = raw.split("\n").filter((line) => line.trim());
+	const recent = limit > 0 ? lines.slice(-limit) : lines;
+	const records: Array<Record<string, unknown>> = [];
+	for (const line of recent) {
+		try {
+			const record = JSON.parse(line) as Record<string, unknown>;
+			if (record && typeof record === "object") records.push(record);
+		} catch {
+			// a partially written line at the tail is expected while a worker runs
+		}
+	}
+	return records;
+}
+
 export function readTranscript(logPath: string, maxEntries = 40): LogEntry[] {
 	if (!existsSync(logPath)) return [];
 	let raw: string;

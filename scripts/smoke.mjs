@@ -65,6 +65,7 @@ import {
 	resolveExtensions,
 	resolveModelChoice,
 } from "../extensions/lib/providers.ts";
+import { chatBlocks, chatText } from "../extensions/lib/chat.ts";
 import { diffReport, gitDiff, gitHead, isCommit, statText } from "../extensions/lib/git.ts";
 import { planRetry } from "../extensions/lib/retry.ts";
 import {
@@ -596,6 +597,41 @@ await test("templates parse into a run and ordered tasks", () => {
 	assert.equal(findTemplate(cwd, "SHARED")?.tasks.length, 1, "lookup is case-insensitive");
 	assert.equal(findTemplate(cwd, "missing"), undefined);
 	rmSync(home, { recursive: true, force: true });
+});
+
+await test("worker events read as a conversation", () => {
+	const blocks = chatBlocks([
+		{ type: "agent_start" },
+		{
+			type: "message_end",
+			message: {
+				role: "user",
+				content: [{ type: "text", text: "You are worker dispatch_x in run \"r\".\n\n## Task\nPort it.\n\n## Rules\n- work" }],
+			},
+		},
+		{ type: "message_end", message: { role: "assistant", content: [{ type: "thinking", thinking: "read the file first" }] } },
+		{ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Reading it." }] } },
+		{ type: "tool_execution_start", toolName: "read", args: { path: "src/a.ts" } },
+		{ type: "tool_execution_end", result: { content: [{ type: "text", text: "export const a = 1;\nmore" }] }, isError: false },
+		{ type: "message_end", message: { role: "toolResult", content: [{ type: "text", text: "duplicate" }] } },
+		{ type: "tool_execution_end", result: { content: [{ type: "text", text: "tsc: 2 errors" }] }, isError: true },
+		{ type: "agent_settled" },
+	]);
+	assert.deepEqual(blocks.map((block) => block.kind), ["start", "user", "thinking", "assistant", "tool", "result", "result", "settle"]);
+	assert.equal(blocks[1]?.text, "Port it.", "the preamble collapses to the brief");
+	assert.equal(blocks[4]?.name, "read");
+	assert.equal(blocks[4]?.text, "src/a.ts");
+	assert.equal(blocks[6]?.isError, true);
+	assert.ok(!blocks.some((block) => block.text === "duplicate"), "toolResult messages are not repeated");
+
+	const withThinking = chatText(blocks, { thinking: true });
+	assert.match(withThinking, /▶ you: Port it\./);
+	assert.match(withThinking, /◆ worker: Reading it\./);
+	assert.match(withThinking, /→ read src\/a\.ts/);
+	assert.match(withThinking, /export const a = 1;/);
+	assert.match(withThinking, /\(thinking\) read the file first/);
+	assert.match(withThinking, /✗ tsc: 2 errors/);
+	assert.doesNotMatch(chatText(blocks), /thinking/);
 });
 
 await test("a run report renders as markdown with tasks, outcome and cost", () => {
