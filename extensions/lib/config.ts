@@ -43,6 +43,10 @@ export interface OrchestraConfig {
 	 * MCP servers, interactive gates and other extensions the coordinator has loaded.
 	 */
 	workerIsolation: boolean;
+	/** Maximum rows in the always-on widget (hint row excluded). */
+	widgetMaxLines: number;
+	/** Show settled/done rows in the widget instead of collapsing them into a counter. */
+	widgetShowSettled: boolean;
 	/** Per-agent overrides applied on top of the agent markdown frontmatter. */
 	agents: Record<string, AgentOverride>;
 }
@@ -56,6 +60,8 @@ export const DEFAULT_CONFIG: OrchestraConfig = {
 	notifyOnSettle: true,
 	sessionMode: "no-session",
 	workerIsolation: true,
+	widgetMaxLines: 8,
+	widgetShowSettled: false,
 	agents: {},
 };
 
@@ -93,6 +99,10 @@ function coerce(base: OrchestraConfig, patch: Record<string, unknown>): Orchestr
 	if (typeof patch.stateDir === "string" && patch.stateDir.trim()) next.stateDir = patch.stateDir.trim();
 	if (patch.sessionMode === "no-session" || patch.sessionMode === "session") next.sessionMode = patch.sessionMode;
 	if (typeof patch.workerIsolation === "boolean") next.workerIsolation = patch.workerIsolation;
+	if (typeof patch.widgetMaxLines === "number" && patch.widgetMaxLines > 0) {
+		next.widgetMaxLines = Math.floor(patch.widgetMaxLines);
+	}
+	if (typeof patch.widgetShowSettled === "boolean") next.widgetShowSettled = patch.widgetShowSettled;
 
 	if (patch.agents && typeof patch.agents === "object" && !Array.isArray(patch.agents)) {
 		for (const [name, value] of Object.entries(patch.agents as Record<string, unknown>)) {

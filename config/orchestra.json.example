@@ -5,6 +5,8 @@
   "timeoutMs": 900000,
   "keepOpen": true,
   "notifyOnSettle": true,
+  "widgetMaxLines": 8,
+  "widgetShowSettled": false,
   "sessionMode": "no-session",
   "agents": {
     "reviewer": {

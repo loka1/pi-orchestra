@@ -19,6 +19,8 @@ file is ignored as a whole, so a typo never stops pi from starting.
   "keepOpen": true,
   "notifyOnSettle": true,
   "workerIsolation": true,
+  "widgetMaxLines": 8,
+  "widgetShowSettled": false,
   "sessionMode": "no-session",
   "agents": {
     "reviewer": { "model": "deepseek/deepseek-v4.1-flash", "thinking": "high", "tools": ["read", "grep", "ls"] }
@@ -37,6 +39,8 @@ file is ignored as a whole, so a typo never stops pi from starting.
 | `workerIsolation` | `true` | Start workers with `--no-extensions -e <this extension>`: no MCP, no other extensions, no interactive gates, no recursive dispatch. |
 | `sessionMode` | `"no-session"` | `"session"` keeps worker sessions in pi's session store so `pi --resume` can reopen one. |
 | `workerCommand` | *(auto)* | Explicit pi executable for workers. Auto-detection uses the running runtime, then `pi`. |
+| `widgetMaxLines` | `8` | Rows in the always-on widget before `+N more · /orchestra browse` (the hint row is extra). |
+| `widgetShowSettled` | `false` | Show settled/done rows in the widget instead of collapsing them into a counter. |
 | `stateDir` | `.pi/orchestra` | Where `state.json`, `logs/`, `mail/` and `prompts/` live. |
 | `agents` | `{}` | Per-agent overrides of model, thinking level or tool list. |
 

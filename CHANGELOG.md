@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-30
+
+### Added
+
+- **`/orchestra browse`** — an interactive list of tasks, workers and runs:
+  fuzzy search, `tab` to switch scope, `enter` for a detail view with the
+  worker report and transcript tail, `m` to message, `x` to stop, `f` to
+  follow, `o` to switch the active run. `/orchestra` opens it in TUI mode;
+  print and RPC modes print the same data as text.
+- **`/orchestra open <id>`** and **`/orchestra find <query>`** for scripted use.
+- `task_list` and `worker_list` take `filter`, `limit` (default 20) and
+  `offset`, and end with `showing 1–20 of 24 — offset=20` instead of dumping
+  every row into the model's context.
+- `widgetMaxLines` (default 8) and `widgetShowSettled` (default false) config
+  keys.
+
+### Changed
+
+- **The widget is a component now**, so it knows the viewport width: rows are
+  truncated with `…` instead of being clipped by pi, they are ordered by
+  urgency (`question` → `running` → `timeout`/`failed` → `ready` → settled)
+  and capped with `+N more · /orchestra browse`. Settled rows collapse into a
+  counter.
+- Timeouts render as `⏱ timeout 15m` with their age instead of looking like a
+  generic failure, and the widget reports how many workers timed out.
+- Task status now defers to its dispatch, on write and again when state is
+  reloaded. A task whose worker settled can no longer keep a `✗` glyph, and a
+  stopped worker returns its task to `pending` deterministically.
+
+### Fixed
+
+- Widget rows were emitted in creation order with no width awareness, so long
+  titles were cut mid-word and pi printed `... (widget truncated)`.
+- `statusLine`/widget counters disagreed with the worker rows after a restart
+  (e.g. `0 running` while two tasks showed `◌` ready).
+
 ## [0.1.1] - 2026-11-29
 
 ### Changed
