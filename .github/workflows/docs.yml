@@ -45,6 +45,14 @@ jobs:
           source: ./_site
           destination: ./_site_build
 
+      # The theme points "Edit this page" at the page's path inside the built
+      # tree; the source of every page is wiki/<name>.md, and Home is index.md.
+      - name: Point "Edit this page" at the source
+        run: |
+          find ./_site_build -name '*.html' -print0 |
+            xargs -0 sed -i -E 's#/edit/main/index\.md#/edit/main/wiki/Home.md#g; s#/edit/main/([A-Za-z_-]+)\.md#/edit/main/wiki/\1.md#g'
+          grep -o 'edit/main/[^"]*' ./_site_build/index.html | sort -u
+
       - uses: actions/upload-pages-artifact@v3
         with:
           path: ./_site_build
