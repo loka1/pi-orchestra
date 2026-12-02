@@ -22,6 +22,8 @@ file is ignored as a whole, so a typo never stops pi from starting.
   "workerIsolation": true,
   "widgetMaxLines": 8,
   "widgetShowSettled": false,
+  "widget": "auto",
+  "staleRunHours": 12,
   "providerExtensions": [],
   "sessionMode": "no-session",
   "budgetUsdPerWorker": 0,
@@ -62,9 +64,29 @@ file is ignored as a whole, so a typo never stops pi from starting.
 | `workerCommand` | *(auto)* | Explicit pi executable for workers. Auto-detection uses the running runtime, then `pi`. |
 | `widgetMaxLines` | `8` | Rows in the always-on widget before `+N more · /orchestra browse` (the hint row is extra). |
 | `widgetShowSettled` | `false` | Show settled/done rows in the widget instead of collapsing them into a counter. |
+| `widget` | `"auto"` | `auto` mounts the widget body only while work is live (a worker starting, running, waiting on a question, or orphaned) and clears it when the last one settles; `always` keeps it whenever there is a run; `off` removes the widget **and** the status line. `/orchestra hide` / `/orchestra show` set it per project; the project value is stored in `state.json` as `ui.widget` and wins over this key. |
+| `staleRunHours` | `12` | A run whose workers are all terminal and whose last activity is older than this stops being the current run: a new session starts with no run, no widget, and new work creates a fresh run. `0` keeps the old behaviour (the newest run is always current). Nothing is deleted — `/orchestra runs` still lists it and `/orchestra use <run>` reopens and pins it. |
 | `providerExtensions` | `[]` | Extension files (or `npm:`/`git:` package specs) an isolated worker must load to reach its provider. Discovered from your installed packages when possible. |
 | `stateDir` | `.pi/orchestra` | Where `state.json`, `logs/`, `mail/` and `prompts/` live. |
 | `agents` | `{}` | Per-agent overrides of model, thinking level or tool list. |
+
+## When is a run current?
+
+`.pi/orchestra/state.json` is per directory and survives sessions, so the run you
+started yesterday is still there today. It is only *shown* as the current run
+while it can still move:
+
+1. `/orchestra use <run>` (or `o` in the browser) pins a run — pinned beats everything.
+2. Otherwise the active run, then the newest run that is **not stale**.
+3. A run is stale when every dispatch is terminal (note `orphaned` is not: that
+   process may still be alive), no task is pending/ready/running/blocked, and the
+   newest of `run.updatedAt`, the dispatches' end times and the tasks' `updatedAt`
+   is older than `staleRunHours`.
+
+A stale run is invisible to the widget and to `runOf()`, so `task_create` and
+`worker_start` start a new run instead of appending to yesterday's. Everything
+stays on disk: `/orchestra runs`, `/orchestra status` and `action=run_list` still
+see it, and `/orchestra reset` clears the store (archiving `state.json` first).
 
 ## State directory
 

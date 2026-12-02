@@ -34,6 +34,9 @@ The `/orchestra` command is for humans; the model uses the tools.
 /orchestra stop <id>           abort and stop a worker
 /orchestra questions           pending questions/gates
 /orchestra config              state dir, config sources, effective config
+/orchestra hide                hide the widget and status line in this project
+/orchestra show [mode]         bring them back: auto (default), always, off
+/orchestra reset               archive this project's state and start clean
 /orchestra back                leave a joined chat (same as esc/ctrl+g)
 ```
 
@@ -94,7 +97,7 @@ above the editor is not focusable. Keys and behaviour are in
 | `prune` | `days?` (30), `dryRun?` | Deletes archived runs and orphaned logs/prompts/mail/exports older than the window. |
 | `archive` | `keep?` | Moves all but the newest `keep` runs (default 5) to `.pi/orchestra/archive/`. |
 | `templates` | — | Lists run templates. |
-| `reset` | — | Stop everything, archive `state.json`, start clean. |
+| `reset` | — | Stop everything, archive `state.json`, start clean. Keeps `ui.widget` (the `/orchestra hide` preference), drops the `use` pin. |
 
 ## Example session
 
