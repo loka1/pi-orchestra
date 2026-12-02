@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
+### Added
+
+- **`widget` mode: `auto` (default), `always`, `off`.** In `auto` the always-on
+  widget body is mounted only while a worker is starting, running, waiting on a
+  question or orphaned, and is unmounted as soon as the last one settles — the
+  one-line status bar stays. `off` removes the widget *and* the status line;
+  `always` keeps the old "mounted whenever there is a run" behaviour.
+- **`/orchestra hide` and `/orchestra show [auto|always|off]`.** The choice is
+  stored per project (`state.json` → `ui.widget`) and wins over the config key, so
+  a new session in that directory stays quiet without editing any file.
+- **`/orchestra reset` (alias `clean`).** Asks for confirmation, stops the
+  session's workers, copies `state.json` to `state.<ts>.bak.json` and clears runs,
+  tasks, dispatches and gates. Logs, prompts and mail stay on disk for `prune`.
+  The tool action `reset` now shares the same code path.
+- **`staleRunHours` (default `12`).** A run whose workers are all terminal (an
+  `orphaned` process is not terminal) and whose last activity is older than the
+  window stops being the current run, so a fresh session starts with no run and
+  new work creates a new one instead of appending to yesterday's. `0` restores the
+  previous behaviour.
+- `state.ui` in `state.json`: `widget` (the hide/show preference) and
+  `pinnedRunId` (set by `/orchestra use`, so reopening an old run on purpose does
+  not get hidden again).
+- `/orchestra status` in a session with no current run points at the earlier runs
+  that are kept on disk.
+
+### Changed
+
+- **The widget no longer shows another session's work.** `refreshUI` renders the
+  current run only: with no run (a new directory, or only stale/older runs) the
+  status line and the widget are both cleared instead of counting every dispatch
+  in the store. The widget's animation timer keeps its 500 ms dirty-check.
+- `/orchestra use <run>` (and `o` in the browser) pins the run it switches to, and
+  creating a new run releases the pin.
+- The staleness window also applies to `runOf()`, so `task_create` / `worker_start`
+  in a new session never attach to a finished run from days ago.
+
+### Fixed
+
+- A run that ended days ago no longer reappears on screen in a new session — the
+  cause was `activeRun()` always falling back to the newest run, plus terminal
+  `timeout` rows that the widget never collapsed, so it could not unmount.
+- `state.ui` survives a reset: hiding the widget is a choice about the terminal,
+  not about the data. The `use` pin does not survive it.
+
 ## [0.5.0] - 2026-11-30
 
 ### Added

@@ -38,7 +38,7 @@ you (coordinator)                    worker (pi --mode rpc)
 - **Joinable.** `/orchestra join <id>` (or `j` in the browser) opens one worker's conversation full-screen: what you asked, what it replied, thinking and tool calls, with a composer that steers a live worker or hands a settled one follow-up work. `esc` returns to the browser, `ctrl+g` to your own session.
 - **Reviewable.** Every dispatch records the git commit it started from, so `D` in the browser (or `action=diff`) shows exactly what that worker changed, and `action=report` writes a markdown run report for a PR.
 - **Self-correcting.** Dependency cycles are refused instead of deadlocking a run, `retries` re-dispatches a failed worker with the failure in the brief, and a coordinator restart tells orphaned processes (still alive) apart from lost ones — and can stop them.
-- **Live status.** A compact, width-aware widget ordered by what needs you (questions → running → failed/timeout → ready → settled), plus `/orchestra browse`: a scrollable, searchable list of tasks, workers and runs with detail, message, stop and follow actions.
+- **Live status.** A compact, width-aware widget ordered by what needs you (questions → running → failed/timeout → ready → settled), mounted only while work is live, plus `/orchestra browse`: a scrollable, searchable list of tasks, workers and runs with detail, message, stop and follow actions.
 - **Durable, local, private.** One JSON state file, one JSONL log per worker, all under `.pi/orchestra/` (git-ignored by the extension itself). Nothing leaves the machine except the model calls you already make.
 - **Isolated by default.** Workers start with `--no-extensions` plus this extension only: no MCP servers, no interactive permission gates, no recursion into more workers.
 
@@ -158,6 +158,9 @@ Tab completes after `/orchestra`: the subcommand first, then the live argument
 /orchestra templates           list run templates
 /orchestra template <name>     create a run from a template
 /orchestra config              state dir, config sources, effective config
+/orchestra hide                hide the widget and status line in this project
+/orchestra show [mode]         bring them back (`auto`, `always`, `off`)
+/orchestra reset               archive this project's state and start clean
 /orchestra archive [keep]      move finished runs to .pi/orchestra/archive/
 /orchestra prune [days]        delete archived runs and orphaned files older than N days
 /orchestra back                leave a joined chat (inside it: /back, /exit)
@@ -238,6 +241,23 @@ never shows a failure glyph, and a timeout keeps its `⏱ n m` marker.
 The always-on widget is deliberately small: it renders the top
 `widgetMaxLines` rows plus `+N more · /orchestra browse`, and collapses settled
 tasks into a counter unless `widgetShowSettled` is on.
+
+### Keeping the widget quiet
+
+The widget body only costs viewport space while it earns it. With the default
+`widget: "auto"`, it mounts while workers are starting, running, waiting on a
+question or orphaned, and disappears once the last one settles — the one-line
+status bar stays, so `3 done · 1 question` is still visible. `/orchestra hide`
+turns both off for this project (persisted in `state.json`, so a new session in
+the same directory stays quiet); `/orchestra show` brings them back, and
+`/orchestra show always` pins the widget on even when nothing is running.
+
+`.pi/orchestra/state.json` is per directory and outlives sessions on purpose, so
+a finished run does not vanish from `/orchestra runs`. It does stop being
+*current*: once nothing in it has moved for `staleRunHours` (12 by default) the
+next session starts with no run and no widget instead of yesterday's screen.
+Nothing is deleted — `/orchestra use <run>` reopens it and pins it, and
+`/orchestra reset` archives the whole store and starts from zero.
 
 → [Browsing](https://loka1.github.io/pi-orchestra/Browsing.html): keys, detail view, bulk actions.
 
@@ -486,6 +506,8 @@ Merged from JSON files (project wins over global):
   "workerIsolation": true,
   "widgetMaxLines": 8,
   "widgetShowSettled": false,
+  "widget": "auto",
+  "staleRunHours": 12,
   "providerExtensions": [],
   "sessionMode": "no-session",
   "budgetUsdPerWorker": 0,
@@ -528,6 +550,8 @@ Merged from JSON files (project wins over global):
 | `stateDir` | `.pi/orchestra` | Where state, logs and prompts live. |
 | `widgetMaxLines` | `8` | Rows in the always-on widget before `+N more` (hint row excluded). |
 | `widgetShowSettled` | `false` | Show settled rows instead of collapsing them into a counter. |
+| `widget` | `"auto"` | `auto` mounts the widget only while work is live, `always` keeps it whenever there is a run, `off` removes widget and status line. `/orchestra hide|show` overrides it per project. |
+| `staleRunHours` | `12` | A finished run older than this stops being the current run in a new session (0 = never). It stays in `/orchestra runs`. |
 | `agents` | `{}` | Per-agent overrides of model/thinking/tools. |
 
 ### Which model does a worker run?

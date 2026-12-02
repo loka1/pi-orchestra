@@ -16,6 +16,7 @@ import { join } from "node:path";
 
 import {
 	activeRun,
+	archiveAndClearState,
 	archiveRuns,
 	createDispatch,
 	createRun,
@@ -31,7 +32,10 @@ import {
 	reconcileOrphans,
 	findDependencyCycle,
 	isTerminalStatus,
+	isRunStale,
 	refreshTaskReadiness,
+	runLastActivity,
+	runOf,
 	saveState,
 	setTaskDeps,
 	storePaths,
@@ -50,6 +54,7 @@ import {
 	effectiveTask,
 	formatCost,
 	formatTokens,
+	hasLiveWork,
 	matchesQuery,
 	pageOf,
 	statusLine,
@@ -1239,6 +1244,137 @@ await test("worker invocation resolves to a runnable command", () => {
 	assert.deepEqual(invocation.args.slice(-3), ["--mode", "rpc", "--no-session"]);
 	const explicit = getPiInvocation(["--mode", "rpc"], "/opt/pi");
 	assert.deepEqual(explicit, { command: "/opt/pi", args: ["--mode", "rpc"] });
+});
+
+await test("an old finished run is not this session's run", () => {
+	const state = emptyState();
+	const run = createRun(state, { name: "yesterday" });
+	const task = createTask(state, { runId: run.id, title: "build the thing" });
+	const dispatch = createDispatch(state, {
+		runId: run.id,
+		taskId: task.id,
+		agent: "worker",
+		spec: "x",
+		keepOpen: false,
+	});
+	const old = new Date(Date.now() - 3 * 86_400_000).toISOString();
+	state.dispatches[dispatch.id].status = "timeout";
+	state.dispatches[dispatch.id].startedAt = old;
+	state.dispatches[dispatch.id].endedAt = old;
+	state.tasks[task.id].status = "failed";
+	state.tasks[task.id].updatedAt = old;
+	run.updatedAt = old;
+
+	const window = 12 * 3_600_000;
+	assert.equal(isRunStale(state, run, window), true, "finished three days ago");
+	assert.equal(activeRun(state, { staleAfterMs: window }), undefined, "no current run in a new session");
+	assert.equal(activeRun(state), run, "without a window the old behaviour is kept");
+	assert.equal(runLastActivity(state, run), Date.parse(old), "staleness is measured from the newest timestamp");
+
+	// New work starts a fresh run instead of appending to yesterday's.
+	const fresh = runOf(state, { staleAfterMs: window });
+	assert.notEqual(fresh.id, run.id);
+	assert.equal(state.activeRunId, fresh.id);
+});
+
+await test("a run that can still move is never hidden", () => {
+	const window = 60_000;
+	const old = new Date(Date.now() - 30 * 86_400_000).toISOString();
+
+	const withOrphan = emptyState();
+	const orphanRun = createRun(withOrphan, { name: "orphaned" });
+	const orphan = createDispatch(withOrphan, { runId: orphanRun.id, agent: "worker", spec: "x", keepOpen: false });
+	withOrphan.dispatches[orphan.id].status = "orphaned";
+	withOrphan.dispatches[orphan.id].startedAt = old;
+	orphanRun.updatedAt = old;
+	assert.equal(isRunStale(withOrphan, orphanRun, window), false, "an orphaned process may still be alive");
+	assert.equal(activeRun(withOrphan, { staleAfterMs: window }), orphanRun);
+
+	const withReady = emptyState();
+	const readyRun = createRun(withReady, { name: "waiting" });
+	const readyTask = createTask(withReady, { runId: readyRun.id, title: "waiting task" });
+	withReady.tasks[readyTask.id].updatedAt = old;
+	readyRun.updatedAt = old;
+	assert.equal(isRunStale(withReady, readyRun, window), false, "a ready task has work to do");
+
+	// `/orchestra use` pins an old run so it stays current on purpose.
+	const pinned = emptyState();
+	const pinnedRun = createRun(pinned, { name: "reopened" });
+	const done = createDispatch(pinned, { runId: pinnedRun.id, agent: "worker", spec: "x", keepOpen: false });
+	pinned.dispatches[done.id].status = "settled";
+	pinned.dispatches[done.id].startedAt = old;
+	pinned.dispatches[done.id].endedAt = old;
+	pinnedRun.updatedAt = old;
+	assert.equal(activeRun(pinned, { staleAfterMs: window }), undefined);
+	pinned.ui = { pinnedRunId: pinnedRun.id };
+	assert.equal(activeRun(pinned, { staleAfterMs: window }), pinnedRun, "a pin beats the window");
+});
+
+await test("the widget only mounts while work is live", () => {
+	const state = emptyState();
+	assert.equal(hasLiveWork(state, undefined), false, "no run, no widget");
+
+	const run = createRun(state, { name: "live" });
+	const task = createTask(state, { runId: run.id, title: "work" });
+	assert.equal(hasLiveWork(state, run), false, "a ready task waits for the coordinator, it does not mount the widget");
+
+	const dispatch = createDispatch(state, { runId: run.id, taskId: task.id, agent: "worker", spec: "x", keepOpen: false });
+	state.dispatches[dispatch.id].status = "running";
+	assert.equal(hasLiveWork(state, run), true);
+
+	state.dispatches[dispatch.id].status = "settled";
+	state.dispatches[dispatch.id].endedAt = new Date().toISOString();
+	state.tasks[task.id].status = "done";
+	assert.equal(hasLiveWork(state, run), false, "everything settled: the widget clears");
+});
+
+await test("/orchestra reset archives the state and starts clean", () => {
+	const dir = mkdtempSync(join(tmpdir(), "orchestra-reset-"));
+	ensureStore(dir);
+	const before = loadState(dir);
+	const run = createRun(before, { name: "before reset" });
+	createTask(before, { runId: run.id, title: "doomed" });
+	before.ui = { widget: "off", pinnedRunId: run.id };
+	saveState(dir, before);
+
+	const state = loadState(dir);
+	const { archive } = archiveAndClearState(dir, state);
+	assert.ok(archive && existsSync(archive), "state.json is copied aside before clearing");
+	assert.match(archive, /state\.\d+\.bak\.json$/);
+	assert.equal(Object.keys(state.runs).length, 0);
+	assert.equal(Object.keys(state.tasks).length, 0);
+	assert.equal(state.activeRunId, undefined);
+	assert.equal(state.ui.widget, "off", "hiding the widget survives a reset");
+	assert.equal(state.ui.pinnedRunId, undefined, "the use-pin does not");
+	saveState(dir, state);
+	assert.equal(Object.keys(loadState(dir).runs).length, 0);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+await test("hide, show, reset and the staleness window are wired up", () => {
+	const names = ORCHESTRA_COMMANDS.map((command) => command.name);
+	for (const name of ["hide", "show", "reset"]) assert.ok(names.includes(name), `${name} is missing`);
+	assert.equal(new Set(names).size, names.length, "command names are unique");
+	const completions = completeOrchestraArgument("re");
+	assert.ok(completions.some((item) => item.value === "reset"), "reset completes");
+
+	assert.equal(DEFAULT_CONFIG.widget, "auto");
+	assert.equal(DEFAULT_CONFIG.staleRunHours, 12);
+	const dir = mkdtempSync(join(tmpdir(), "orchestra-widget-"));
+	mkdirSync(join(dir, ".pi"), { recursive: true });
+	writeFileSync(join(dir, ".pi", "orchestra.json"), JSON.stringify({ widget: "off", staleRunHours: 2 }));
+	const home = mkdtempSync(join(tmpdir(), "orchestra-widget-home-"));
+	const previousHome = process.env.HOME;
+	process.env.HOME = home;
+	try {
+		const { config } = loadConfig(dir);
+		assert.equal(config.widget, "off");
+		assert.equal(config.staleRunHours, 2);
+	} finally {
+		process.env.HOME = previousHome;
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(home, { recursive: true, force: true });
+	}
 });
 
 rmSync(root, { recursive: true, force: true });

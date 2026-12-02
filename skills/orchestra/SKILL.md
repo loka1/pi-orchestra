@@ -61,6 +61,8 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
   "notifyOnSettle": true,
   "widgetMaxLines": 8,
   "widgetShowSettled": false,
+  "widget": "auto",
+  "staleRunHours": 12,
   "providerExtensions": [],
   "sessionMode": "session",
   "budgetUsdPerWorker": 2,
@@ -77,7 +79,7 @@ Each spec must contain: the target (paths), the change, constraints, what the wo
 
 Agents are markdown files with frontmatter in `~/.pi/agent/agents/` and `.pi/agents/` (same format as pi's subagent example). A worker inherits your model when the agent names none and `inheritModel` is true.
 
-State, logs and prompts live in `.pi/orchestra/` (git-ignored by the extension itself); exports land in `exports/`, archived runs in `archive/`.
+State, logs and prompts live in `.pi/orchestra/` (git-ignored by the extension itself); exports land in `exports/`, archived runs in `archive/`. The state is per directory and outlives sessions, so a run that finished more than `staleRunHours` ago is no longer treated as current — new work creates a new run. `/orchestra reset` archives the whole store and starts clean, `/orchestra hide` / `/orchestra show` toggle the widget for this project.
 
 Run templates (`/orchestra templates`) can create a whole run from a markdown plan instead of eight `task_create` calls.
 

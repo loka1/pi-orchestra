@@ -8,6 +8,8 @@
   "notifyOnSettle": true,
   "widgetMaxLines": 8,
   "widgetShowSettled": false,
+  "widget": "auto",
+  "staleRunHours": 12,
   "providerExtensions": [],
   "sessionMode": "session",
   "budgetUsdPerWorker": 2,
