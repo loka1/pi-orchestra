@@ -10,6 +10,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import type { WidgetMode } from "./types.ts";
 
 export type SessionMode = "no-session" | "session";
 
@@ -76,6 +77,18 @@ export interface OrchestraConfig {
 	/** Show settled/done rows in the widget instead of collapsing them into a counter. */
 	widgetShowSettled: boolean;
 	/**
+	 * How much of the UI is mounted: `auto` (default) shows the widget only while
+	 * work is live, `always` keeps it whenever there is a run, `off` removes both the
+	 * widget and the status line. `/orchestra hide|show` overrides this per project.
+	 */
+	widget: WidgetMode;
+	/**
+	 * A run whose work is finished stops being the current run once nothing in it has
+	 * moved for this many hours (0 = never). The run itself is kept — `/orchestra runs`
+	 * and `/orchestra use <run>` still reach it.
+	 */
+	staleRunHours: number;
+	/**
 	 * Extra extension files (or `npm:`/`git:` package specs) an isolated worker
 	 * should load — typically a provider package. Discovered automatically when
 	 * possible; this list is for the rest.
@@ -106,6 +119,8 @@ export const DEFAULT_CONFIG: OrchestraConfig = {
 	retryBackoffMs: 2000,
 	widgetMaxLines: 8,
 	widgetShowSettled: false,
+	widget: "auto",
+	staleRunHours: 12,
 	providerExtensions: [],
 	agents: {},
 };
@@ -166,6 +181,8 @@ function coerce(base: OrchestraConfig, patch: Record<string, unknown>): Orchestr
 		next.widgetMaxLines = Math.floor(patch.widgetMaxLines);
 	}
 	if (typeof patch.widgetShowSettled === "boolean") next.widgetShowSettled = patch.widgetShowSettled;
+	if (patch.widget === "auto" || patch.widget === "always" || patch.widget === "off") next.widget = patch.widget;
+	if (typeof patch.staleRunHours === "number" && patch.staleRunHours >= 0) next.staleRunHours = patch.staleRunHours;
 	if (Array.isArray(patch.providerExtensions)) {
 		next.providerExtensions = patch.providerExtensions.filter((entry): entry is string => typeof entry === "string");
 	}

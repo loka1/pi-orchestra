@@ -186,6 +186,26 @@ export interface WidgetOptions {
 	now?: number;
 }
 
+/**
+ * True while something is actually *running* in this run: a worker starting, running
+ * or waiting on an answer, an orphaned process still alive, or a task that is running
+ * or blocked. Ready/pending tasks alone do not count — they wait for the coordinator,
+ * and the status line already says how many there are.
+ *
+ * The widget's `auto` mode mounts only when this is true, so a settled run leaves the
+ * viewport alone instead of holding eight rows of finished history.
+ */
+export function hasLiveWork(state: OrchestraState, run?: Run): boolean {
+	if (!run) return false;
+	const dispatches = listDispatches(state, run.id);
+	// `orphaned` counts: the process may still be alive and its task is stuck until you decide.
+	if (dispatches.some((dispatch) => isLiveStatus(dispatch.status) || dispatch.status === "orphaned")) return true;
+	return listTasks(state, run.id).some((task) => {
+		const status = effectiveTask(state, task).status;
+		return status === "running" || status === "blocked";
+	});
+}
+
 interface Row {
 	priority: number;
 	created: string;

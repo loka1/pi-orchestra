@@ -74,6 +74,7 @@ export function loadState(root: string): OrchestraState {
 		parsed.dispatches ??= {};
 		parsed.gates ??= {};
 		parsed.seq ??= 0;
+		parsed.ui ??= {};
 		return parsed;
 	} catch {
 		return emptyState();
@@ -96,14 +97,85 @@ export function nowIso(): string {
 	return new Date().toISOString();
 }
 
-export function activeRun(state: OrchestraState): Run | undefined {
-	if (state.activeRunId && state.runs[state.activeRunId]) return state.runs[state.activeRunId];
-	const runs = Object.values(state.runs).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-	return runs.length > 0 ? runs[runs.length - 1] : undefined;
+export interface ActiveRunOptions {
+	/**
+	 * Hide a run whose work is finished once nothing in it has moved for this long
+	 * (0 = never; every finished run stays current). See `staleRunHours`.
+	 */
+	staleAfterMs?: number;
+	/** Clock override for tests. */
+	now?: number;
 }
 
-export function runOf(state: OrchestraState): Run {
-	const run = activeRun(state);
+/** The newest timestamp anything in `run` *did* (creation alone does not count). */
+export function runLastActivity(state: OrchestraState, run: Run): number {
+	const stamps: Array<string | undefined> = [run.updatedAt];
+	for (const dispatch of listDispatches(state, run.id)) {
+		// A finished dispatch last did something when it ended; only a live one moves.
+		const ended = dispatch.endedAt ?? dispatch.settledAt;
+		if (ended) stamps.push(ended);
+		else stamps.push(dispatch.startedAt, dispatch.lastEventAt);
+	}
+	for (const task of listTasks(state, run.id)) stamps.push(task.updatedAt);
+	let newest = 0;
+	for (const stamp of stamps) {
+		if (!stamp) continue;
+		const value = Date.parse(stamp);
+		if (Number.isFinite(value) && value > newest) newest = value;
+	}
+	return newest;
+}
+
+/**
+ * A run is stale when it can no longer make progress on its own — every worker is
+ * terminal (note: `orphaned` is not, its process may still be alive) and no task
+ * is waiting to run — and its last activity is older than the window.
+ *
+ * Staleness only affects *visibility*: the run and its history stay in the state
+ * and in `/orchestra runs`; it is simply not treated as this session's work.
+ */
+export function isRunStale(
+	state: OrchestraState,
+	run: Run,
+	staleAfterMs: number,
+	now = Date.now(),
+): boolean {
+	if (!(staleAfterMs > 0)) return false;
+	const live = listDispatches(state, run.id).some((dispatch) => !isTerminalStatus(dispatch.status));
+	if (live) return false;
+	const waiting = listTasks(state, run.id).some(
+		(task) => task.status === "pending" || task.status === "ready" || task.status === "running" || task.status === "blocked",
+	);
+	if (waiting) return false;
+	const last = runLastActivity(state, run);
+	return last > 0 && now - last >= staleAfterMs;
+}
+
+/**
+ * The run a session should treat as current.
+ *
+ * Explicit wins: `state.activeRunId` is honoured even when the run is stale if it
+ * was pinned by `/orchestra use`, so an old run can be reopened on purpose. Otherwise
+ * stale runs are skipped and a fresh session starts with no run at all.
+ */
+export function activeRun(state: OrchestraState, options: ActiveRunOptions = {}): Run | undefined {
+	const staleAfterMs = options.staleAfterMs ?? 0;
+	const now = options.now ?? Date.now();
+	const pinned = state.ui?.pinnedRunId;
+	const usable = (run: Run): boolean => run.id === pinned || !isRunStale(state, run, staleAfterMs, now);
+
+	const explicit = state.activeRunId ? state.runs[state.activeRunId] : undefined;
+	if (explicit && usable(explicit)) return explicit;
+
+	const runs = Object.values(state.runs).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+	for (let index = runs.length - 1; index >= 0; index -= 1) {
+		if (usable(runs[index])) return runs[index];
+	}
+	return undefined;
+}
+
+export function runOf(state: OrchestraState, options: ActiveRunOptions = {}): Run {
+	const run = activeRun(state, options);
 	if (!run) {
 		const created = createRun(state, { name: "main" });
 		state.activeRunId = created.id;
@@ -130,6 +202,8 @@ export function createRun(
 	};
 	state.runs[run.id] = run;
 	state.activeRunId = run.id;
+	// A new run is the current one; drop the `/orchestra use` pin of an older run.
+	state.ui = { ...state.ui, pinnedRunId: undefined };
 	return run;
 }
 
@@ -511,6 +585,35 @@ export function pruneStore(root: string, state: OrchestraState, options: PruneOp
 // ---------------------------------------------------------------------------
 // archiving: keep state.json small without losing history
 // ---------------------------------------------------------------------------
+
+/**
+ * The blunt instrument behind `action=reset` and `/orchestra reset`: copy the whole
+ * store aside, then empty the live state in place so the coordinator keeps its reference.
+ *
+ * Logs, prompts, mail and the archive stay on disk (use `prune` to reclaim them).
+ * The project's *UI preference* survives — hiding the widget is a choice about the
+ * terminal, not about the data — while the `/orchestra use` pin does not.
+ */
+export function archiveAndClearState(root: string, state: OrchestraState): { archive?: string } {
+	const paths = storePaths(root);
+	let archive: string | undefined;
+	if (existsSync(paths.stateFile)) {
+		archive = join(root, `state.${Date.now()}.bak.json`);
+		try {
+			writeFileSync(archive, readFileSync(paths.stateFile));
+		} catch {
+			// Archiving is best effort: a reset must still clear the state.
+			archive = undefined;
+		}
+	}
+	for (const bucket of [state.runs, state.tasks, state.dispatches, state.gates] as Array<Record<string, unknown>>) {
+		for (const key of Object.keys(bucket)) delete bucket[key];
+	}
+	state.seq = 0;
+	state.activeRunId = undefined;
+	state.ui = { widget: state.ui?.widget };
+	return { archive };
+}
 
 export interface ArchiveResult {
 	/** Runs moved out of the live state. */

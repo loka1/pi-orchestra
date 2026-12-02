@@ -22,13 +22,13 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { type AgentScope, discoverAgents, findAgent } from "./lib/agents.ts";
 import { type OrchestraConfig, DEFAULT_CONFIG, loadConfig, resolveStateDir } from "./lib/config.ts";
-import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, activeRun, archiveRuns, pidAlive, pruneStore, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, killPid, listDispatches, listTasks, loadState, newId,
+import { type Dispatch, type Gate, type OrchestraState, type Run, type Task, activeRun, archiveAndClearState, archiveRuns, pidAlive, pruneStore, createDispatch, createRun, createTask, ensureStore, isTerminalStatus, killPid, listDispatches, listTasks, loadState, newId,
 	reconcileOrphans, setTaskDeps, nowIso, refreshTaskReadiness, runOf, saveState, storePaths, totalUsage } from "./lib/state.ts";
 import { pendingQuestions, postQuestion, waitForAnswer, writeAnswer } from "./lib/mail.ts";
 import { readRecords, readTranscript, searchLogs, transcriptText } from "./lib/log.ts";
@@ -44,6 +44,7 @@ import {
 	fit,
 	formatCost,
 	formatTokens,
+	hasLiveWork,
 	liveDispatches,
 	questionReport,
 	runSummary,
@@ -366,18 +367,70 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		runtime.uiDirty = true;
 	}
 
+	/** The staleness window for `activeRun`, from `staleRunHours` (0 = keep every finished run current). */
+	function staleAfterMs(): number {
+		return Math.max(0, runtime.config.staleRunHours) * 60 * 60 * 1000;
+	}
+
+	/**
+	 * The run this session works on: the active (or `/orchestra use` pinned) run, otherwise
+	 * the newest run that is not stale. `undefined` in a fresh session whose previous runs
+	 * finished hours ago — that is what keeps yesterday's run off today's screen.
+	 */
+	function currentRun(): Run | undefined {
+		return activeRun(runtime.state, { staleAfterMs: staleAfterMs() });
+	}
+
+	/** `ui.widget` (set by `/orchestra hide|show`) wins over the `widget` config key. */
+	function widgetMode(): "auto" | "always" | "off" {
+		return runtime.state.ui?.widget ?? runtime.config.widget;
+	}
+
+	/** Drop the widget body: used when nothing is live, when switched off, and on shutdown. */
+	function unmountWidget(ctx: ExtensionContext): void {
+		runtime.widgetMounted = false;
+		runtime.widgetTui = undefined;
+		runtime.lastWidget = undefined;
+		try {
+			ctx.ui.setWidget("orchestra", undefined);
+		} catch {
+			// Best effort: print/rpc modes have no widget surface.
+		}
+	}
+
 	function refreshUI(ctx: ExtensionContext | undefined): void {
 		if (!ctx?.hasUI) return;
 		try {
-			ctx.ui.setStatus("orchestra", statusLine(runtime.state, activeRun(runtime.state)));
-			if (ctx.mode === "tui") {
+			const mode = widgetMode();
+			const run = currentRun();
+			if (mode === "off") {
+				ctx.ui.setStatus("orchestra", undefined);
+				unmountWidget(ctx);
+				runtime.browseRepaint?.();
+				return;
+			}
+			// No current run (nothing here yet, or only older sessions' runs): leave both
+			// surfaces empty instead of summarising history that is not this session's work.
+			if (!run && !runtime.watchId) {
+				ctx.ui.setStatus("orchestra", undefined);
+				unmountWidget(ctx);
+				runtime.browseRepaint?.();
+				return;
+			}
+
+			ctx.ui.setStatus("orchestra", statusLine(runtime.state, run));
+			const lines = widgetText(run);
+			// `auto` mounts only while work is live; a watched transcript always shows.
+			const mounted = mode === "always" || Boolean(runtime.watchId) || hasLiveWork(runtime.state, run);
+			if (!mounted || lines.length === 0) {
+				unmountWidget(ctx);
+			} else if (ctx.mode === "tui") {
 				installWidget(ctx);
 			} else {
-				const lines = widgetText();
 				const key = lines.join("\n");
 				if (key !== runtime.lastWidget) {
 					runtime.lastWidget = key;
-					ctx.ui.setWidget("orchestra", lines.length > 0 ? lines : undefined);
+					ctx.ui.setWidget("orchestra", lines);
 				}
 			}
 			runtime.browseRepaint?.();
@@ -387,9 +440,10 @@ function registerCoordinator(pi: ExtensionAPI): void {
 	}
 
 	/** The widget body: prioritised, capped and width-fitted by the render callback below. */
-	function widgetText(): string[] {
+	function widgetText(run: Run | undefined): string[] {
 		if (runtime.watchId) return watchLines(runtime.watchId);
-		return widgetRows(runtime.state, activeRun(runtime.state), {
+		if (!run) return [];
+		return widgetRows(runtime.state, run, {
 			maxLines: runtime.config.widgetMaxLines,
 			showSettled: runtime.config.widgetShowSettled,
 		});
@@ -409,7 +463,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			runtime.widgetTui = tui;
 			return {
 				render(width: number) {
-					return widgetText().map((line) => colorizeWidget(theme, truncateToWidth(line, width)));
+					return widgetText(currentRun()).map((line) => colorizeWidget(theme, truncateToWidth(line, width)));
 				},
 				invalidate() {},
 			};
@@ -810,14 +864,14 @@ function registerCoordinator(pi: ExtensionAPI): void {
 		retries?: number;
 	}): Promise<{ dispatch: Dispatch; worker: WorkerProcess }> {
 		const cwd = runtime.cwd;
-		const live = liveDispatches(runtime.state, activeRun(runtime.state)?.id);
+		const live = liveDispatches(runtime.state, currentRun()?.id);
 		if (live.length >= runtime.config.maxConcurrency) {
 			throw new Error(
 				`Concurrency limit reached (${runtime.config.maxConcurrency} workers running). Wait for one to settle or raise maxConcurrency in .pi/orchestra.json.`,
 			);
 		}
 
-		const run = runOf(runtime.state);
+		const run = runOf(runtime.state, { staleAfterMs: staleAfterMs() });
 		if (checkRunBudget(run)) {
 			throw new Error(
 				run.budgetPaused
@@ -1298,7 +1352,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 
 			switch (params.action) {
 				case "status": {
-					const run = activeRun(runtime.state);
+					const run = currentRun();
 					if (!run) {
 						return textResult(
 							`orchestra: no run yet. Create one with action=run_create, then add tasks with action=task_create. Agents: ${agentNames(ctx.cwd)}.`,
@@ -1372,13 +1426,16 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						throw new Error(`Unknown run. Use action=run_list to see runs.`);
 					}
 					runtime.state.activeRunId = params.runId;
+					// Pin it: an explicitly reopened run stays current even when it is old enough
+					// for the staleness window (see `staleRunHours`).
+					runtime.state.ui = { ...runtime.state.ui, pinnedRunId: params.runId };
 					persist();
 					return textResult(`Active run is now ${params.runId}.`);
 				}
 
 				case "task_create": {
 					if (!params.title) throw new Error("task_create requires `title`.");
-					const run = params.runId ? runtime.state.runs[params.runId] : runOf(runtime.state);
+					const run = params.runId ? runtime.state.runs[params.runId] : runOf(runtime.state, { staleAfterMs: staleAfterMs() });
 					if (!run) throw new Error(`Unknown run ${params.runId}.`);
 					const task = createTask(runtime.state, {
 						runId: run.id,
@@ -1601,7 +1658,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				case "search": {
 					const query = (params.filter ?? "").trim();
 					if (!query) throw new Error("search requires `filter` (the text to look for in worker transcripts).");
-					const scoped = params.runId ? [params.runId] : activeRun(runtime.state) ? [activeRun(runtime.state)?.id as string] : [];
+					const scoped = params.runId ? [params.runId] : currentRun() ? [currentRun()?.id as string] : [];
 					const dispatchIds =
 						params.runId || scoped.length
 							? Object.values(runtime.state.dispatches)
@@ -1640,7 +1697,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				case "metrics": {
 					const run = params.runId
 						? runtime.state.runs[params.runId]
-						: (activeRun(runtime.state) ?? undefined);
+						: (currentRun() ?? undefined);
 					if (!run) throw new Error("No run to measure. Pass runId or create a run first.");
 					const metrics = runMetrics(runtime.state, run.id);
 					return textResult(metricsTable(metrics), {
@@ -1670,7 +1727,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				}
 
 				case "report": {
-					const run = params.runId ? runtime.state.runs[params.runId] : (activeRun(runtime.state) ?? undefined);
+					const run = params.runId ? runtime.state.runs[params.runId] : (currentRun() ?? undefined);
 					if (!run) throw new Error("No run to report on. Pass runId or create a run first.");
 					const metrics = runMetrics(runtime.state, run.id);
 					const changes: Record<string, string> = {};
@@ -1691,7 +1748,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				}
 
 				case "budget": {
-					const run = params.runId ? runtime.state.runs[params.runId] : (activeRun(runtime.state) ?? undefined);
+					const run = params.runId ? runtime.state.runs[params.runId] : (currentRun() ?? undefined);
 					if (!run) throw new Error("No run to budget. Pass runId or create a run first.");
 					const usage = totalUsage(runtime.state, run.id);
 					if (params.budgetUsd === undefined) {
@@ -1736,7 +1793,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				case "export": {
 					const run = params.runId
 						? runtime.state.runs[params.runId]
-						: (activeRun(runtime.state) ?? undefined);
+						: (currentRun() ?? undefined);
 					if (!run) throw new Error("No run to export. Pass runId or create a run first.");
 					const metrics = runMetrics(runtime.state, run.id);
 					const format = (params.format ?? "jsonl").toLowerCase();
@@ -1780,18 +1837,15 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					);
 					runtime.workers.clear();
 					runtime.finalized.clear();
-					const archive = join(runtime.root, `state.${Date.now()}.bak.json`);
-					try {
-						if (existsSync(storePaths(runtime.root).stateFile)) {
-							writeFileSync(archive, readFileSync(storePaths(runtime.root).stateFile));
-						}
-					} catch {
-						// Archiving is best effort.
-					}
-					runtime.state = { version: 1, seq: 0, runs: {}, tasks: {}, dispatches: {}, gates: {} };
+					const { archive } = archiveAndClearState(runtime.root, runtime.state);
 					persist();
 					runtime.watchId = undefined;
-					return textResult(`Reset orchestration state (archived to ${archive}).`);
+					refreshUI(ctx);
+					return textResult(
+						archive
+							? `Reset orchestration state (archived to ${archive}).`
+							: "Reset orchestration state (there was no state file to archive).",
+					);
 				}
 
 				default:
@@ -1837,7 +1891,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			lastCtx = ctx;
 			ready(ctx.cwd);
 			if (params.dispatch.trim() === "*") {
-				const targets = liveDispatches(runtime.state, activeRun(runtime.state)?.id);
+				const targets = liveDispatches(runtime.state, currentRun()?.id);
 				if (targets.length === 0) return textResult("No live workers to broadcast to.");
 				const lines: string[] = [];
 				for (const target of targets) {
@@ -1929,7 +1983,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 
 	function resolveWaitTargets(id?: string): string[] {
 		if (id) return [requireDispatch(id).id];
-		return liveDispatches(runtime.state, activeRun(runtime.state)?.id).map((dispatch) => dispatch.id);
+		return liveDispatches(runtime.state, currentRun()?.id).map((dispatch) => dispatch.id);
 	}
 
 	async function waitForSettled(ids: string[], timeoutMs: number, signal?: AbortSignal): Promise<string> {
@@ -2277,9 +2331,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					done,
 					{
 						items: (scope, filter, sort) =>
-							browseItems(runtime.state, activeRun(runtime.state), scope, filter, sort),
+							browseItems(runtime.state, currentRun(), scope, filter, sort),
 						title: () => {
-							const run = activeRun(runtime.state);
+							const run = currentRun();
 							return run ? `orchestra — ${run.name} (${shortId(run.id)})` : "orchestra — no run";
 						},
 						initial: session,
@@ -2385,7 +2439,9 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			session.selectedId = result.item.id;
 			if (result.kind === "useRun") {
 				runtime.state.activeRunId = result.item.runId;
+				runtime.state.ui = { ...runtime.state.ui, pinnedRunId: result.item.runId };
 				persist();
+				refreshUI(ctx);
 				notify(ctx, `Active run is now ${result.item.title}.`, "info");
 				continue;
 			}
@@ -2448,7 +2504,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 			switch (sub) {
 				case undefined:
 				case "status": {
-					const run = activeRun(runtime.state);
+					const run = currentRun();
 					const body = run
 						? [
 								runSummary(runtime.state, run),
@@ -2459,6 +2515,14 @@ function registerCoordinator(pi: ExtensionAPI): void {
 							].join("\n")
 						: "No run yet. Ask the model to start one, or use /orchestra workers after a dispatch.";
 					notify(ctx, body);
+					const earlier = Object.values(runtime.state.runs).length;
+					if (!run && earlier > 0) {
+						notify(
+							ctx,
+							`${earlier} earlier run(s) are kept from previous sessions but are not current (/orchestra runs, then /orchestra use <id>).`,
+							"info",
+						);
+					}
 					return;
 				}
 				case "browse":
@@ -2469,7 +2533,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					return;
 				case "open": {
 					const needle = arg.trim();
-					const run = activeRun(runtime.state);
+					const run = currentRun();
 					const candidates = [
 						...browseItems(runtime.state, run, "tasks"),
 						...browseItems(runtime.state, run, "workers"),
@@ -2511,6 +2575,71 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					refreshUI(ctx);
 					notify(ctx, "Stopped watching.", "info");
 					return;
+				case "hide":
+				case "show": {
+					const requested = arg.trim().toLowerCase();
+					if (sub === "hide") {
+						runtime.state.ui = { ...runtime.state.ui, widget: "off" };
+						persist();
+						refreshUI(ctx);
+						notify(
+							ctx,
+							"Orchestra UI hidden for this project. `/orchestra show` brings the widget back; `/orchestra status` always works.",
+							"info",
+						);
+						return;
+					}
+					if (requested && requested !== "auto" && requested !== "always" && requested !== "off") {
+						notify(ctx, "Usage: /orchestra show [auto|always|off]", "error");
+						return;
+					}
+					const mode = (requested || "auto") as "auto" | "always" | "off";
+					runtime.state.ui = { ...runtime.state.ui, widget: mode };
+					persist();
+					refreshUI(ctx);
+					notify(
+						ctx,
+						mode === "off"
+							? "Orchestra UI off for this project."
+							: mode === "always"
+								? "Widget pinned on for this project, even when nothing is running."
+								: "Widget back to auto: it appears while workers are live and clears when they settle.",
+						"info",
+					);
+					return;
+				}
+				case "reset":
+				case "clean": {
+					const live = [...runtime.workers.keys()];
+					if (ctx.mode === "tui" || ctx.mode === "rpc") {
+						const counts = `${Object.keys(runtime.state.runs).length} run(s), ${Object.keys(runtime.state.tasks).length} task(s), ${live.length} live worker(s)`;
+						const ok = await ctx.ui.confirm(
+							"Reset orchestra state",
+							`Archive this project's state (${counts}) and start clean? Logs stay on disk.`,
+						);
+						if (!ok) return;
+					}
+					await Promise.all(
+						[...runtime.workers.values()].map(async (worker) => {
+							await worker.abort().catch(() => undefined);
+							await worker.stop().catch(() => undefined);
+						}),
+					);
+					runtime.workers.clear();
+					runtime.finalized.clear();
+					runtime.watchId = undefined;
+					const { archive } = archiveAndClearState(runtime.root, runtime.state);
+					persist();
+					refreshUI(ctx);
+					notify(
+						ctx,
+						archive
+							? `Reset. Previous state archived to ${archive}.`
+							: "Reset. There was no state file to archive.",
+						"info",
+					);
+					return;
+				}
 				case "stop": {
 					const dispatch = requireDispatch(arg.trim());
 					const worker = runtime.workers.get(dispatch.id);
@@ -2605,6 +2734,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						return;
 					}
 					runtime.state.activeRunId = run.id;
+					runtime.state.ui = { ...runtime.state.ui, pinnedRunId: run.id };
 					persist();
 					refreshUI(ctx);
 					notify(ctx, `Active run is now ${run.id}${run.name ? ` — ${run.name}` : ""}.`);
@@ -2647,7 +2777,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					return;
 				}
 				case "export": {
-					const run = activeRun(runtime.state);
+					const run = currentRun();
 					if (!run) {
 						notify(ctx, "No active run to export.", "warning");
 						return;
@@ -2666,7 +2796,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					return;
 				}
 				case "metrics": {
-					const run = activeRun(runtime.state);
+					const run = currentRun();
 					if (!run) {
 						notify(ctx, "No active run to measure.", "warning");
 						return;
@@ -2680,7 +2810,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 						notify(ctx, "Usage: /orchestra broadcast <message>", "error");
 						return;
 					}
-					const targets = liveDispatches(runtime.state, activeRun(runtime.state)?.id);
+					const targets = liveDispatches(runtime.state, currentRun()?.id);
 					if (targets.length === 0) {
 						notify(ctx, "No live workers to broadcast to.", "warning");
 						return;
@@ -2755,7 +2885,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 				}
 
 				case "report": {
-					const run = activeRun(runtime.state);
+					const run = currentRun();
 					if (!run) {
 						notify(ctx, "No active run to report on.", "warning");
 						return;
@@ -2777,7 +2907,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 					return;
 				}
 				case "budget": {
-					const run = activeRun(runtime.state);
+					const run = currentRun();
 					if (!run) {
 						notify(ctx, "No active run to budget.", "warning");
 						return;
@@ -2893,7 +3023,7 @@ function registerCoordinator(pi: ExtensionAPI): void {
 	});
 
 	pi.on("before_agent_start", async (event) => {
-		const run = activeRun(runtime.state);
+		const run = currentRun();
 		if (!run) return;
 		const live = liveDispatches(runtime.state, run.id);
 		if (live.length === 0) return;

@@ -133,6 +133,20 @@ export interface Gate {
 	answeredAt?: string;
 }
 
+/** How much of the always-on UI this project wants. */
+export type WidgetMode = "auto" | "always" | "off";
+
+/**
+ * Per-project UI preferences, persisted in `state.json` so they survive sessions:
+ * what `/orchestra hide` / `/orchestra show` and `/orchestra use` set.
+ */
+export interface UiState {
+	/** Overrides the `widget` config key for this project. */
+	widget?: WidgetMode;
+	/** Run reopened with `/orchestra use`; it stays current even when a stale run would be hidden. */
+	pinnedRunId?: string;
+}
+
 export interface OrchestraState {
 	version: 1;
 	activeRunId?: string;
@@ -141,10 +155,11 @@ export interface OrchestraState {
 	tasks: Record<string, Task>;
 	dispatches: Record<string, Dispatch>;
 	gates: Record<string, Gate>;
+	ui?: UiState;
 }
 
 export function emptyState(): OrchestraState {
-	return { version: 1, seq: 0, runs: {}, tasks: {}, dispatches: {}, gates: {} };
+	return { version: 1, seq: 0, runs: {}, tasks: {}, dispatches: {}, gates: {}, ui: {} };
 }
 
 export function emptyUsage(): DispatchUsage {
